@@ -344,7 +344,13 @@ fn frontmatter_crlf_eof_multiline_lists_and_always_apply() {
     let root = dir.path();
     init_workspace(root).unwrap();
     fs::write(root.join(".dotagents/rules/crlf.md"), raw).unwrap();
-    let files = compile_targets(root, &["cursor".to_string()], &PathBuf::from("/home/u"), false).unwrap();
+    let files = compile_targets(
+        root,
+        &["cursor".to_string()],
+        &PathBuf::from("/home/u"),
+        false,
+    )
+    .unwrap();
     let mdc = files
         .iter()
         .find(|f| f.rel_path == ".cursor/rules/crlf.mdc")
@@ -387,7 +393,9 @@ fn import_copilot_cursor_mdc_codex_and_merge_mcp() {
     let count = import_existing(root).unwrap();
     assert_eq!(count, 4);
     assert!(root.join(".dotagents/rules/imported-copilot.md").is_file());
-    assert!(root.join(".dotagents/rules/imported-cursor-rust.md").is_file());
+    assert!(root
+        .join(".dotagents/rules/imported-cursor-rust.md")
+        .is_file());
 
     let merged_mcp = fs::read_to_string(root.join(".dotagents/mcp.json")).unwrap();
     assert!(merged_mcp.contains("claude_srv"));
@@ -408,7 +416,13 @@ fn write_generated_refuses_symlinks() {
     fs::write(&outside, "do not touch").unwrap();
     symlink(&outside, root.join("CLAUDE.md")).unwrap();
 
-    let files = compile_targets(root, &["claude".to_string()], &PathBuf::from("/home/u"), false).unwrap();
+    let files = compile_targets(
+        root,
+        &["claude".to_string()],
+        &PathBuf::from("/home/u"),
+        false,
+    )
+    .unwrap();
     let res = write_generated(root, &files, false);
     assert!(res.is_err());
     assert_eq!(fs::read_to_string(&outside).unwrap(), "do not touch");
@@ -469,7 +483,12 @@ fn prunes_orphaned_cursor_mdc_when_zero_rules() {
     assert!(root.join(".cursor/rules/general.mdc").is_file());
 
     // With cursor active, orphaned .mdc is pruned even with 0 generated files
-    write_generated(root, &files_zero, targets_include(&cursor_targets, "cursor")).unwrap();
+    write_generated(
+        root,
+        &files_zero,
+        targets_include(&cursor_targets, "cursor"),
+    )
+    .unwrap();
     assert!(!root.join(".cursor/rules/general.mdc").exists());
 }
 
@@ -489,7 +508,11 @@ fn unify_preserves_existing_dotagents_mcp_and_backs_up_dotagents_files() {
         r#"{"mcpServers":{"new_from_claude":{"command":"npx","args":["-y","new-srv"]}}}"#,
     )
     .unwrap();
-    fs::write(root.join("CLAUDE.md"), "- Always run cargo test before commit.\n").unwrap();
+    fs::write(
+        root.join("CLAUDE.md"),
+        "- Always run cargo test before commit.\n",
+    )
+    .unwrap();
 
     let mut empty = Cursor::new(Vec::<u8>::new());
     let mut out = Vec::new();
@@ -564,15 +587,15 @@ fn git_exclude_adds_untracked_only_and_cleans_obsolete() {
     fs::write(&exclude_path, "*.log\n").unwrap();
 
     init_workspace(root).unwrap();
-    fs::write(
-        root.join(".dotagents/config.toml"),
-        "git_exclude = true\n",
-    )
-    .unwrap();
+    fs::write(root.join(".dotagents/config.toml"), "git_exclude = true\n").unwrap();
     assert!(load_config(root).unwrap().git_exclude);
 
     let out = run_cli(root, &["generate", "--targets", "claude,codex"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let exclude = fs::read_to_string(&exclude_path).unwrap();
     assert!(exclude.contains("*.log"));
@@ -895,8 +918,13 @@ fn write_generated_rejects_parent_symlink() {
         let outside_dir = TempDir::new().unwrap();
         symlink(outside_dir.path(), root.join(".cursor")).unwrap();
 
-        let files = compile_targets(root, &["cursor".to_string()], &PathBuf::from("/home/u"), false)
-            .unwrap();
+        let files = compile_targets(
+            root,
+            &["cursor".to_string()],
+            &PathBuf::from("/home/u"),
+            false,
+        )
+        .unwrap();
         let err = write_generated(root, &files, true).unwrap_err();
         assert!(err.contains("Refusing to overwrite symlink"));
     }
@@ -927,9 +955,15 @@ fn find_literal_secrets_detects_args_url_and_mixed_placeholders() {
 
     let findings = find_literal_secrets(root).unwrap();
     assert_eq!(findings.len(), 3);
-    assert!(findings.iter().any(|f| f.contains("args[1]") && f.contains("glpat-")));
-    assert!(findings.iter().any(|f| f.contains("env 'KEY'") && f.contains("sk-ant-")));
-    assert!(findings.iter().any(|f| f.contains("url") && f.contains("gho_")));
+    assert!(findings
+        .iter()
+        .any(|f| f.contains("args[1]") && f.contains("glpat-")));
+    assert!(findings
+        .iter()
+        .any(|f| f.contains("env 'KEY'") && f.contains("sk-ant-")));
+    assert!(findings
+        .iter()
+        .any(|f| f.contains("url") && f.contains("gho_")));
 }
 
 #[test]
@@ -939,19 +973,20 @@ fn clean_preserves_other_keys_in_codex_config_toml() {
     init_workspace(root).unwrap();
 
     fs::create_dir_all(root.join(".codex")).unwrap();
-    fs::write(
-        root.join(".codex/config.toml"),
-        "model = \"gpt-5\"\n",
-    )
-    .unwrap();
+    fs::write(root.join(".codex/config.toml"), "model = \"gpt-5\"\n").unwrap();
     fs::write(
         root.join(".dotagents/mcp.json"),
         r#"{"mcpServers":{"demo":{"command":"npx","args":["-y","demo"]}}}"#,
     )
     .unwrap();
 
-    let files = compile_targets(root, &["codex".to_string()], &PathBuf::from("/home/u"), false)
-        .unwrap();
+    let files = compile_targets(
+        root,
+        &["codex".to_string()],
+        &PathBuf::from("/home/u"),
+        false,
+    )
+    .unwrap();
     write_generated(root, &files, false).unwrap();
 
     let before = fs::read_to_string(root.join(".codex/config.toml")).unwrap();
@@ -973,7 +1008,11 @@ fn smart_sync_reports_change_when_pruning_deleted_skill() {
 
     let skill_dir = root.join(".dotagents/skills/temp-skill");
     fs::create_dir_all(&skill_dir).unwrap();
-    fs::write(skill_dir.join("SKILL.md"), "---\ntargets: [\"claude\"]\n---\nHello\n").unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\ntargets: [\"claude\"]\n---\nHello\n",
+    )
+    .unwrap();
 
     let targets = vec!["claude".to_string()];
     let home = PathBuf::from("/home/u");
@@ -1018,8 +1057,13 @@ fn agent_vault_path_detection_and_remote_secret_error() {
     )
     .unwrap();
 
-    let files = compile_targets(root, &["claude".to_string()], &PathBuf::from("/home/u"), false)
-        .unwrap();
+    let files = compile_targets(
+        root,
+        &["claude".to_string()],
+        &PathBuf::from("/home/u"),
+        false,
+    )
+    .unwrap();
     let mcp = files.iter().find(|f| f.rel_path == ".mcp.json").unwrap();
     let val: serde_json::Value = serde_json::from_str(&mcp.content).unwrap();
     assert_eq!(
@@ -1029,11 +1073,7 @@ fn agent_vault_path_detection_and_remote_secret_error() {
     assert_eq!(val["mcpServers"]["arg_secret"]["command"], "agent-vault");
 
     // Remote MCP with secret:// and vault_wrap = true must error
-    fs::write(
-        root.join(".dotagents/config.toml"),
-        "vault_wrap = true\n",
-    )
-    .unwrap();
+    fs::write(root.join(".dotagents/config.toml"), "vault_wrap = true\n").unwrap();
     fs::write(
         root.join(".dotagents/mcp.json"),
         r#"{
@@ -1047,8 +1087,13 @@ fn agent_vault_path_detection_and_remote_secret_error() {
     )
     .unwrap();
 
-    let err = compile_targets(root, &["claude".to_string()], &PathBuf::from("/home/u"), false)
-        .unwrap_err();
+    let err = compile_targets(
+        root,
+        &["claude".to_string()],
+        &PathBuf::from("/home/u"),
+        false,
+    )
+    .unwrap_err();
     assert!(err.contains("cannot be wrapped with agent-vault"));
 }
 
@@ -1065,10 +1110,14 @@ fn git_exclude_preserves_other_targets_on_subset_generate_and_init() {
     assert!(git_init.status.success());
 
     assert!(run_cli(root, &["init", "--git-exclude"]).status.success());
-    assert!(run_cli(root, &["generate", "--targets", "all"]).status.success());
-    assert!(run_cli(root, &["generate", "--targets", "claude", "--git-exclude"])
+    assert!(run_cli(root, &["generate", "--targets", "all"])
         .status
         .success());
+    assert!(
+        run_cli(root, &["generate", "--targets", "claude", "--git-exclude"])
+            .status
+            .success()
+    );
     assert!(run_cli(root, &["init", "--git-exclude"]).status.success());
 
     let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();

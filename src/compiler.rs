@@ -191,7 +191,9 @@ pub fn validate_targets(targets: &[String]) -> Result<(), String> {
     for t in targets {
         let valid = t == "all"
             || t == "*"
-            || ALL_TARGETS.iter().any(|supported| supported.eq_ignore_ascii_case(t));
+            || ALL_TARGETS
+                .iter()
+                .any(|supported| supported.eq_ignore_ascii_case(t));
         if !valid {
             return Err(format!(
                 "Invalid target '{}'. Supported targets: {}, all",
@@ -483,8 +485,7 @@ pub fn import_existing(root: &Path) -> Result<usize, String> {
     }
 
     if mcp_updated {
-        let json_out =
-            serde_json::to_string_pretty(&merged_mcp).map_err(|e| e.to_string())? + "\n";
+        let json_out = serde_json::to_string_pretty(&merged_mcp).map_err(|e| e.to_string())? + "\n";
         fs::write(&dot_mcp_path, json_out).map_err(|e| e.to_string())?;
     }
 
@@ -861,8 +862,7 @@ pub fn compile_targets_with_options(
         let raw = fs::read_to_string(&mcp_path).map_err(|e| e.to_string())?;
         let manifest: McpManifest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         let rendered = render_mcp_for_os(&manifest, home, is_windows, vault_wrap)?;
-        let json_text =
-            serde_json::to_string_pretty(&rendered).map_err(|e| e.to_string())? + "\n";
+        let json_text = serde_json::to_string_pretty(&rendered).map_err(|e| e.to_string())? + "\n";
 
         if (wants("claude") || wants("gemini"))
             && (!rendered.mcp_servers.is_empty() || root.join(".mcp.json").is_file())
@@ -992,12 +992,7 @@ fn looks_like_literal_secret(val: &str) -> Option<&'static str> {
     None
 }
 
-fn push_secret_finding(
-    findings: &mut Vec<String>,
-    server_name: &str,
-    field: &str,
-    val: &str,
-) {
+fn push_secret_finding(findings: &mut Vec<String>, server_name: &str, field: &str, val: &str) {
     if let Some(prefix) = looks_like_literal_secret(val) {
         findings.push(format!(
             "MCP server '{}' {} contains literal credential (prefix '{}'). Use 'secret://NAME' or '${{VAR}}' instead.",
@@ -1128,8 +1123,14 @@ pub fn update_git_exclude(root: &Path, generated_rel_paths: &[String]) -> Result
         if norm.is_empty() {
             continue;
         }
-        if norm.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
-            return Err(format!("Invalid path segment for .git/info/exclude: {}", norm));
+        if norm
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(format!(
+                "Invalid path segment for .git/info/exclude: {}",
+                norm
+            ));
         }
         if !tracked.contains(norm) {
             let entry = if norm.starts_with('#') || norm.starts_with('!') {
@@ -1231,7 +1232,11 @@ fn collect_dir_rel_paths(base: &Path, current: &Path, out: &mut Vec<String>) -> 
     Ok(())
 }
 
-fn collect_dir_files(base: &Path, current: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+fn collect_dir_files(
+    base: &Path,
+    current: &Path,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
     let mut rels = Vec::new();
     collect_dir_rel_paths(base, current, &mut rels)?;
     for rel in rels {
@@ -1244,7 +1249,10 @@ fn collect_dir_files(base: &Path, current: &Path, out: &mut Vec<(String, Vec<u8>
 fn reject_symlinks_in_tree(path: &Path, rel_prefix: &str) -> Result<(), String> {
     reject_if_symlink(path, rel_prefix)?;
     if path.is_dir() {
-        for entry in fs::read_dir(path).map_err(|e| e.to_string())?.filter_map(|e| e.ok()) {
+        for entry in fs::read_dir(path)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok())
+        {
             let child = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             let child_rel = format!("{}/{}", rel_prefix, name);
@@ -1269,7 +1277,10 @@ fn load_skills(root: &Path) -> Result<Vec<SkillSpec>, String> {
         return Ok(Vec::new());
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(&skills_root).map_err(|e| e.to_string())?.filter_map(|e| e.ok()) {
+    for entry in fs::read_dir(&skills_root)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok())
+    {
         let p = entry.path();
         let raw_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
         reject_if_symlink(&p, &format!(".dotagents/skills/{}", raw_name))?;
@@ -1284,7 +1295,10 @@ fn load_skills(root: &Path) -> Result<Vec<SkillSpec>, String> {
         let raw_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
         let name = sanitize_rule_name(raw_name)?;
         let skill_md = dir.join("SKILL.md");
-        reject_if_symlink(&skill_md, &format!(".dotagents/skills/{}/SKILL.md", raw_name))?;
+        reject_if_symlink(
+            &skill_md,
+            &format!(".dotagents/skills/{}/SKILL.md", raw_name),
+        )?;
         let targets = if skill_md.is_file() {
             let raw = fs::read_to_string(&skill_md).map_err(|e| e.to_string())?;
             parse_frontmatter(&raw, &name).targets
@@ -1366,20 +1380,22 @@ pub fn sync_skills_with_stats(root: &Path, targets: &[String]) -> Result<SkillSy
 
     for sf in &expected {
         let dest = reject_path_symlinks(root, &sf.rel_path)?;
-        let up_to_date = dest.is_file()
-            && fs::read(&dest)
-                .ok()
-                .is_some_and(|disk| disk == sf.bytes);
+        let up_to_date =
+            dest.is_file() && fs::read(&dest).ok().is_some_and(|disk| disk == sf.bytes);
         if !up_to_date {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             fs::write(&dest, &sf.bytes).map_err(|e| e.to_string())?;
-            state.files.insert(sf.rel_path.clone(), sha256_hex(&sf.bytes));
+            state
+                .files
+                .insert(sf.rel_path.clone(), sha256_hex(&sf.bytes));
             state_dirty = true;
             changed += 1;
         } else if !state.files.contains_key(&sf.rel_path) {
-            state.files.insert(sf.rel_path.clone(), sha256_hex(&sf.bytes));
+            state
+                .files
+                .insert(sf.rel_path.clone(), sha256_hex(&sf.bytes));
             state_dirty = true;
         }
     }
@@ -1485,8 +1501,8 @@ pub fn clean_generated(root: &Path) -> Result<usize, String> {
                 fs::remove_file(&p).map_err(|e| e.to_string())?;
                 remove_empty_ancestors(root, p.parent());
             } else {
-                let toml_text = toml::to_string_pretty(&toml::Value::Table(tbl))
-                    .map_err(|e| e.to_string())?;
+                let toml_text =
+                    toml::to_string_pretty(&toml::Value::Table(tbl)).map_err(|e| e.to_string())?;
                 fs::write(&p, toml_text).map_err(|e| e.to_string())?;
             }
         } else {

@@ -110,8 +110,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             if git_exclude {
                 let cfg_path = dir.join("config.toml");
                 if !cfg_path.exists() {
-                    std::fs::write(&cfg_path, "git_exclude = true\n")
-                        .map_err(|e| e.to_string())?;
+                    std::fs::write(&cfg_path, "git_exclude = true\n").map_err(|e| e.to_string())?;
                 }
             }
             let config = load_config(&root)?;
@@ -183,10 +182,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 return Ok(1);
             }
             if dry_run {
-                println!(
-                    "Dry run ({} files):",
-                    files.len() + expected_skills.len()
-                );
+                println!("Dry run ({} files):", files.len() + expected_skills.len());
                 for f in &files {
                     println!("  -> {}", f.rel_path);
                 }
@@ -227,14 +223,8 @@ fn run(cli: Cli) -> Result<i32, String> {
             vault,
         } => {
             let tlist = parse_targets(&targets)?;
-            let outcome = smart_sync_with_options(
-                &root,
-                &tlist,
-                &home,
-                is_windows,
-                from.as_deref(),
-                vault,
-            )?;
+            let outcome =
+                smart_sync_with_options(&root, &tlist, &home, is_windows, from.as_deref(), vault)?;
             if git_exclude || (outcome.mode != "up-to-date" && load_config(&root)?.git_exclude) {
                 sync_git_exclude_from_state(&root)?;
             }

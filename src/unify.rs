@@ -71,12 +71,7 @@ fn strip_cue(norm: &str) -> String {
     norm.to_string()
 }
 
-fn flush_rule_unit(
-    lines: &mut Vec<String>,
-    out: &mut Vec<FoundRule>,
-    agent: &str,
-    file_rel: &str,
-) {
+fn flush_rule_unit(lines: &mut Vec<String>, out: &mut Vec<FoundRule>, agent: &str, file_rel: &str) {
     if lines.is_empty() {
         return;
     }
@@ -164,9 +159,7 @@ pub fn extract_rules_from_markdown(content: &str, agent: &str, file_rel: &str) -
 
 type McpCandidates = BTreeMap<String, Vec<(String, McpServerSpec)>>;
 
-fn collect_existing_sources(
-    root: &Path,
-) -> (Vec<FoundRule>, McpCandidates, Vec<String>, usize) {
+fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<String>, usize) {
     let mut rules = Vec::new();
     let mut mcp_candidates: BTreeMap<String, Vec<(String, McpServerSpec)>> = BTreeMap::new();
     let mut existing_files = Vec::new();
@@ -422,7 +415,9 @@ fn mcp_source_matches_priority(source: &str, priority: Option<&str>) -> bool {
 
 fn format_mcp_spec(spec: &McpServerSpec) -> String {
     if let Some(ref cmd) = spec.command {
-        format!("{} {}", cmd, spec.args.join(" ")).trim().to_string()
+        format!("{} {}", cmd, spec.args.join(" "))
+            .trim()
+            .to_string()
     } else if let Some(ref url) = spec.url {
         url.clone()
     } else {
@@ -716,13 +711,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
                     srv_name
                 );
                 for (idx, (src, spec)) in candidates.iter().enumerate() {
-                    let _ = writeln!(
-                        writer,
-                        "  {}) [{}] {}",
-                        idx + 1,
-                        src,
-                        format_mcp_spec(spec)
-                    );
+                    let _ = writeln!(writer, "  {}) [{}] {}", idx + 1, src, format_mcp_spec(spec));
                 }
                 let ans = prompt_choice(reader, writer, "Elige definicion", "1");
                 let idx = ans.parse::<usize>().unwrap_or(1).saturating_sub(1);
