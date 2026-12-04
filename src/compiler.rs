@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 pub const ALL_TARGETS: &[&str] = &["claude", "codex", "gemini", "cursor", "copilot"];
 pub const DEFAULT_WARN_TOKENS: usize = 400;
@@ -261,10 +262,11 @@ pub fn sanitize_rule_name(raw: &str) -> Result<String, String> {
 
 pub fn init_workspace(root: &Path) -> Result<PathBuf, String> {
     let base = root.join(".dotagents");
-    let rules_dir = base.join("rules");
+    let rules_dir = reject_path_symlinks(root, ".dotagents/rules")?;
     fs::create_dir_all(&rules_dir).map_err(|e| e.to_string())?;
 
     let sample_rule = rules_dir.join("general.md");
+    reject_if_symlink(&sample_rule, ".dotagents/rules/general.md")?;
     if !sample_rule.exists() {
         fs::write(
             &sample_rule,
@@ -274,6 +276,7 @@ pub fn init_workspace(root: &Path) -> Result<PathBuf, String> {
     }
 
     let mcp_file = base.join("mcp.json");
+    reject_if_symlink(&mcp_file, ".dotagents/mcp.json")?;
     if !mcp_file.exists() {
         fs::write(&mcp_file, "{\n  \"mcpServers\": {}\n}\n").map_err(|e| e.to_string())?;
     }
@@ -308,7 +311,7 @@ pub(crate) fn join_rel(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn reject_path_symlinks(root: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn reject_path_symlinks(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let final_path = join_rel(root, rel)?;
     let mut cur = root.to_path_buf();
     let mut cur_rel = String::new();
@@ -389,9 +392,51 @@ pub fn parse_codex_mcp_servers(raw: &str) -> Result<BTreeMap<String, McpServerSp
     Ok(servers)
 }
 
+fn format_yaml_scalar(s: &str) -> String {
+    let needs_quote = s.is_empty()
+        || s != s.trim()
+        || s.chars().any(|c| {
+            matches!(
+                c,
+                ':' | '#'
+                    | '"'
+                    | '\''
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | ','
+                    | '&'
+                    | '*'
+                    | '?'
+                    | '|'
+                    | '-'
+                    | '<'
+                    | '>'
+                    | '='
+                    | '!'
+                    | '%'
+                    | '@'
+                    | '`'
+                    | '\n'
+                    | '\r'
+            )
+        });
+    if needs_quote {
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
+        format!("\"{}\"", escaped)
+    } else {
+        s.to_string()
+    }
+}
+
 pub fn import_existing(root: &Path) -> Result<usize, String> {
-    let base = init_workspace(root)?;
-    let rules_dir = base.join("rules");
+    let _base = init_workspace(root)?;
+    let _rules_dir = reject_path_symlinks(root, ".dotagents/rules")?;
     let mut imported = 0usize;
 
     let sources = [
@@ -405,10 +450,12 @@ pub fn import_existing(root: &Path) -> Result<usize, String> {
         let src = join_rel(root, rel)?;
         if src.is_file() {
             let content = fs::read_to_string(&src).map_err(|e| e.to_string())?;
-            let dest = rules_dir.join(format!("imported-{}.md", name));
+            let dest =
+                reject_path_symlinks(root, &format!(".dotagents/rules/imported-{}.md", name))?;
+            let desc = format_yaml_scalar(&format!("Imported from {}", rel));
             let wrapped = format!(
-                "---\ndescription: Imported from {}\ntargets: [\"*\"]\nglobs: [\"*\"]\n---\n\n{}\n",
-                rel,
+                "---\ndescription: {}\ntargets: [\"*\"]\nglobs: [\"*\"]\n---\n\n{}\n",
+                desc,
                 content.trim()
             );
             fs::write(dest, wrapped).map_err(|e| e.to_string())?;
@@ -438,19 +485,23 @@ pub fn import_existing(root: &Path) -> Result<usize, String> {
                 .join(", ");
             let mut fm = format!(
                 "---\ndescription: {}\ntargets: [\"cursor\"]\nglobs: [{}]\n",
-                doc.description, globs_json
+                format_yaml_scalar(&doc.description),
+                globs_json
             );
             if let Some(aa) = doc.always_apply {
                 fm.push_str(&format!("alwaysApply: {}\n", aa));
             }
             fm.push_str(&format!("---\n\n{}\n", doc.body));
-            let dest = rules_dir.join(format!("imported-cursor-{}.md", clean_stem));
+            let dest = reject_path_symlinks(
+                root,
+                &format!(".dotagents/rules/imported-cursor-{}.md", clean_stem),
+            )?;
             fs::write(dest, fm).map_err(|e| e.to_string())?;
             imported += 1;
         }
     }
 
-    let dot_mcp_path = base.join("mcp.json");
+    let dot_mcp_path = reject_path_symlinks(root, ".dotagents/mcp.json")?;
     let mut merged_mcp = if dot_mcp_path.is_file() {
         let raw = fs::read_to_string(&dot_mcp_path).map_err(|e| e.to_string())?;
         serde_json::from_str::<McpManifest>(&raw).unwrap_or_default()
@@ -591,16 +642,24 @@ fn parse_inline_list(val: &str) -> Vec<String> {
 }
 
 pub fn load_rules(root: &Path) -> Result<Vec<RuleDoc>, String> {
-    let rules_dir = root.join(".dotagents").join("rules");
+    let rules_dir = reject_path_symlinks(root, ".dotagents/rules")?;
     if !rules_dir.is_dir() {
         return Err("Missing .dotagents/rules directory. Run `dotagents init` first.".into());
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(&rules_dir)
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&rules_dir)
         .map_err(|e| e.to_string())?
         .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md"))
-        .collect();
+    {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("md") {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md");
+            reject_if_symlink(&p, &format!(".dotagents/rules/{}", fname))?;
+            if p.is_file() {
+                entries.push(p);
+            }
+        }
+    }
     entries.sort();
 
     let mut docs = Vec::new();
@@ -656,7 +715,20 @@ fn render_mcp_for_os(
             .map(|a| a.replace("{{HOME}}", &home_str))
             .collect();
         if let Some(ref c) = cmd {
-            if is_windows && matches!(c.as_str(), "npx" | "uvx" | "pnpx" | "bunx") {
+            let lower = c.to_ascii_lowercase();
+            if is_windows
+                && matches!(
+                    lower.as_str(),
+                    "npx"
+                        | "npx.cmd"
+                        | "uvx"
+                        | "uvx.cmd"
+                        | "pnpx"
+                        | "pnpx.cmd"
+                        | "bunx"
+                        | "bunx.cmd"
+                )
+            {
                 let mut wrapped = vec!["/c".to_string(), c.clone()];
                 wrapped.extend(args);
                 cmd = Some("cmd".to_string());
@@ -684,6 +756,7 @@ fn render_mcp_for_os(
 
         let has_secret_in_args = args.iter().any(|a| a.contains("secret://"));
         let has_secret_in_headers = headers.values().any(|v| v.contains("secret://"));
+        let has_secret_in_url = url.as_deref().is_some_and(|u| u.contains("secret://"));
 
         if let Some(orig_cmd) = cmd.take() {
             let should_wrap = (!secret_envs.is_empty() || has_secret_in_args || vault_wrap)
@@ -705,16 +778,11 @@ fn render_mcp_for_os(
                 }
                 cmd = Some(orig_cmd);
             }
-        } else {
-            if vault_wrap && (!secret_envs.is_empty() || has_secret_in_headers) {
-                return Err(format!(
-                    "Remote MCP server '{}' has no 'command' and cannot be wrapped with agent-vault, but contains 'secret://' in env/headers.",
-                    name
-                ));
-            }
-            for (k, v) in secret_envs {
-                env.insert(k, v);
-            }
+        } else if !secret_envs.is_empty() || has_secret_in_headers || has_secret_in_url {
+            return Err(format!(
+                "Remote MCP server '{}' has no 'command' and cannot be wrapped with agent-vault, but contains 'secret://' in url/env/headers.",
+                name
+            ));
         }
 
         out.mcp_servers.insert(
@@ -848,7 +916,10 @@ pub fn compile_targets_with_options(
                 .unwrap_or_else(|| d.globs.iter().any(|g| g == "*"));
             let mdc = format!(
                 "---\ndescription: {}\nglobs: {}\nalwaysApply: {}\n---\n\n{}\n",
-                d.description, globs, always_apply, d.body
+                format_yaml_scalar(&d.description),
+                globs,
+                always_apply,
+                d.body
             );
             outputs.push(GeneratedFile {
                 rel_path: format!(".cursor/rules/{}.mdc", d.name),
@@ -893,7 +964,7 @@ pub fn compile_targets_with_options(
     Ok(outputs)
 }
 
-fn reject_if_symlink(path: &Path, rel_path: &str) -> Result<(), String> {
+pub(crate) fn reject_if_symlink(path: &Path, rel_path: &str) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(format!("Refusing to overwrite symlink: {}", rel_path))
@@ -904,12 +975,27 @@ fn reject_if_symlink(path: &Path, rel_path: &str) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 pub fn write_generated(
     root: &Path,
     files: &[GeneratedFile],
     prune_cursor: bool,
 ) -> Result<usize, String> {
     let mut state = load_state(root);
+    let (written, dirty) = write_generated_with_state(root, files, prune_cursor, &mut state)?;
+    if dirty {
+        save_state(root, &state)?;
+    }
+    Ok(written)
+}
+
+pub fn write_generated_with_state(
+    root: &Path,
+    files: &[GeneratedFile],
+    prune_cursor: bool,
+    state: &mut DotagentsState,
+) -> Result<(usize, bool), String> {
+    let mut state_dirty = false;
 
     for gf in files {
         let dest = reject_path_symlinks(root, &gf.rel_path)?;
@@ -917,14 +1003,16 @@ pub fn write_generated(
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         fs::write(&dest, &gf.content).map_err(|e| e.to_string())?;
-        state
-            .files
-            .insert(gf.rel_path.clone(), sha256_hex(gf.content.as_bytes()));
+        let hash = sha256_hex(gf.content.as_bytes());
+        if state.files.get(&gf.rel_path) != Some(&hash) {
+            state.files.insert(gf.rel_path.clone(), hash);
+            state_dirty = true;
+        }
     }
 
     // Clean orphaned .cursor/rules/*.mdc when cursor target is active
     if prune_cursor || files.iter().any(|f| f.rel_path.starts_with(".cursor/")) {
-        let cursor_rules_dir = root.join(".cursor").join("rules");
+        let cursor_rules_dir = reject_path_symlinks(root, ".cursor/rules")?;
         if cursor_rules_dir.is_dir() {
             let expected: HashSet<&str> = files
                 .iter()
@@ -940,7 +1028,9 @@ pub fn write_generated(
                             if !expected.contains(rel.as_str()) {
                                 reject_if_symlink(&p, &rel)?;
                                 let _ = fs::remove_file(&p);
-                                state.files.remove(&rel);
+                                if state.files.remove(&rel).is_some() {
+                                    state_dirty = true;
+                                }
                             }
                         }
                     }
@@ -949,8 +1039,7 @@ pub fn write_generated(
         }
     }
 
-    save_state(root, &state)?;
-    Ok(files.len())
+    Ok((files.len(), state_dirty))
 }
 
 pub fn check_drift(root: &Path, files: &[GeneratedFile]) -> Vec<String> {
@@ -1028,6 +1117,14 @@ pub fn find_literal_secrets(root: &Path) -> Result<Vec<String>, String> {
     Ok(findings)
 }
 
+pub fn ensure_no_literal_secrets(root: &Path) -> Result<(), String> {
+    let findings = find_literal_secrets(root)?;
+    if !findings.is_empty() {
+        return Err(findings.join("\n"));
+    }
+    Ok(())
+}
+
 fn resolve_git_exclude_file(root: &Path) -> Option<PathBuf> {
     if let Ok(out) = Command::new("git")
         .arg("-C")
@@ -1051,13 +1148,17 @@ fn resolve_git_exclude_file(root: &Path) -> Option<PathBuf> {
     }
 }
 
-fn git_tracked_files(root: &Path) -> HashSet<String> {
-    let Ok(out) = Command::new("git")
-        .arg("-C")
+fn git_tracked_files(root: &Path, candidate_paths: &[&str]) -> HashSet<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(root)
-        .args(["ls-files", "-z"])
-        .output()
-    else {
+        .args(["ls-files", "-z", "--", ".dotagents"]);
+    for path in candidate_paths {
+        if !path.is_empty() && !path.starts_with(':') {
+            cmd.arg(path);
+        }
+    }
+    let Ok(out) = cmd.output() else {
         return HashSet::new();
     };
     if !out.status.success() {
@@ -1105,16 +1206,7 @@ pub fn update_git_exclude(root: &Path, generated_rel_paths: &[String]) -> Result
         String::new()
     };
 
-    let mut lines = strip_dotagents_exclude_block(&existing);
-    let tracked = git_tracked_files(root);
-    let mut entries = std::collections::BTreeSet::new();
-
-    if !tracked
-        .iter()
-        .any(|p| p == ".dotagents" || p.starts_with(".dotagents/"))
-    {
-        entries.insert(".dotagents/".to_string());
-    }
+    let mut norm_paths = Vec::with_capacity(generated_rel_paths.len());
     for rel in generated_rel_paths {
         let norm = rel.trim_start_matches("./");
         if norm.contains('\n') || norm.contains('\r') || norm.contains('\0') {
@@ -1132,6 +1224,20 @@ pub fn update_git_exclude(root: &Path, generated_rel_paths: &[String]) -> Result
                 norm
             ));
         }
+        norm_paths.push(norm);
+    }
+
+    let mut lines = strip_dotagents_exclude_block(&existing);
+    let tracked = git_tracked_files(root, &norm_paths);
+    let mut entries = std::collections::BTreeSet::new();
+
+    if !tracked
+        .iter()
+        .any(|p| p == ".dotagents" || p.starts_with(".dotagents/"))
+    {
+        entries.insert(".dotagents/".to_string());
+    }
+    for norm in norm_paths {
         if !tracked.contains(norm) {
             let entry = if norm.starts_with('#') || norm.starts_with('!') {
                 format!("\\{}", norm)
@@ -1183,7 +1289,8 @@ pub fn clear_git_exclude(root: &Path) -> Result<(), String> {
 #[derive(Debug, Clone)]
 pub struct SkillFile {
     pub rel_path: String,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
+    pub hash: String,
 }
 
 fn target_skills_dir(target: &str) -> Option<&'static str> {
@@ -1235,13 +1342,14 @@ fn collect_dir_rel_paths(base: &Path, current: &Path, out: &mut Vec<String>) -> 
 fn collect_dir_files(
     base: &Path,
     current: &Path,
-    out: &mut Vec<(String, Vec<u8>)>,
+    out: &mut Vec<(String, Arc<[u8]>, String)>,
 ) -> Result<(), String> {
     let mut rels = Vec::new();
     collect_dir_rel_paths(base, current, &mut rels)?;
     for rel in rels {
-        let bytes = fs::read(base.join(&rel)).map_err(|e| e.to_string())?;
-        out.push((rel, bytes));
+        let bytes: Arc<[u8]> = fs::read(base.join(&rel)).map_err(|e| e.to_string())?.into();
+        let hash = sha256_hex(&bytes);
+        out.push((rel, bytes, hash));
     }
     Ok(())
 }
@@ -1265,7 +1373,7 @@ fn reject_symlinks_in_tree(path: &Path, rel_prefix: &str) -> Result<(), String> 
 struct SkillSpec {
     name: String,
     targets: Vec<String>,
-    files: Vec<(String, Vec<u8>)>,
+    files: Vec<(String, Arc<[u8]>, String)>,
 }
 
 fn load_skills(root: &Path) -> Result<Vec<SkillSpec>, String> {
@@ -1331,10 +1439,11 @@ pub fn compile_skills(root: &Path, targets: &[String]) -> Result<Vec<SkillFile>,
             if !applies {
                 continue;
             }
-            for (rel_in_skill, bytes) in &skill.files {
+            for (rel_in_skill, bytes, hash) in &skill.files {
                 out.push(SkillFile {
                     rel_path: format!("{}/{}/{}", base_dir, skill.name, rel_in_skill),
-                    bytes: bytes.clone(),
+                    bytes: Arc::clone(bytes),
+                    hash: hash.clone(),
                 });
             }
         }
@@ -1351,7 +1460,7 @@ pub fn check_skills_drift(root: &Path, expected: &[SkillFile]) -> Vec<String> {
             continue;
         };
         let current = fs::read(&dest).unwrap_or_default();
-        if current != sf.bytes {
+        if current.as_slice() != sf.bytes.as_ref() {
             drifted.push(sf.rel_path.clone());
         }
     }
@@ -1363,39 +1472,64 @@ pub struct SkillSyncResult {
     pub changed: usize,
 }
 
+#[allow(dead_code)]
 pub fn sync_skills(root: &Path, targets: &[String]) -> Result<Vec<String>, String> {
     Ok(sync_skills_with_stats(root, targets)?.paths)
 }
 
+#[allow(dead_code)]
 pub fn sync_skills_with_stats(root: &Path, targets: &[String]) -> Result<SkillSyncResult, String> {
     let expected = compile_skills(root, targets)?;
     let mut state = load_state(root);
+    let (res, state_dirty) = sync_skills_with_state(root, targets, &expected, &mut state)?;
+    if state_dirty {
+        save_state(root, &state)?;
+    }
+    Ok(res)
+}
+
+pub fn sync_skills_with_state(
+    root: &Path,
+    targets: &[String],
+    expected: &[SkillFile],
+    state: &mut DotagentsState,
+) -> Result<(SkillSyncResult, bool), String> {
     let mut state_dirty = false;
     let mut changed = 0usize;
 
     let expected_map: BTreeMap<&str, &[u8]> = expected
         .iter()
-        .map(|s| (s.rel_path.as_str(), s.bytes.as_slice()))
+        .map(|s| (s.rel_path.as_str(), s.bytes.as_ref()))
         .collect();
 
-    for sf in &expected {
+    for sf in expected {
         let dest = reject_path_symlinks(root, &sf.rel_path)?;
-        let up_to_date =
-            dest.is_file() && fs::read(&dest).ok().is_some_and(|disk| disk == sf.bytes);
+        let expected_len = sf.bytes.len() as u64;
+        let meta = fs::metadata(&dest).ok();
+        let same_size_file = meta
+            .as_ref()
+            .is_some_and(|m| m.is_file() && m.len() == expected_len);
+
+        let up_to_date = if same_size_file && state.files.get(&sf.rel_path) == Some(&sf.hash) {
+            true
+        } else if same_size_file {
+            fs::read(&dest)
+                .ok()
+                .is_some_and(|disk| disk.as_slice() == sf.bytes.as_ref())
+        } else {
+            false
+        };
+
         if !up_to_date {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             fs::write(&dest, &sf.bytes).map_err(|e| e.to_string())?;
-            state
-                .files
-                .insert(sf.rel_path.clone(), sha256_hex(&sf.bytes));
+            state.files.insert(sf.rel_path.clone(), sf.hash.clone());
             state_dirty = true;
             changed += 1;
-        } else if !state.files.contains_key(&sf.rel_path) {
-            state
-                .files
-                .insert(sf.rel_path.clone(), sha256_hex(&sf.bytes));
+        } else if state.files.get(&sf.rel_path) != Some(&sf.hash) {
+            state.files.insert(sf.rel_path.clone(), sf.hash.clone());
             state_dirty = true;
         }
     }
@@ -1459,13 +1593,13 @@ pub fn sync_skills_with_stats(root: &Path, targets: &[String]) -> Result<SkillSy
         }
     }
 
-    if state_dirty {
-        save_state(root, &state)?;
-    }
-    Ok(SkillSyncResult {
-        paths: expected.into_iter().map(|s| s.rel_path).collect(),
-        changed,
-    })
+    Ok((
+        SkillSyncResult {
+            paths: expected.iter().map(|s| s.rel_path.clone()).collect(),
+            changed,
+        },
+        state_dirty,
+    ))
 }
 
 fn remove_empty_ancestors(root: &Path, start: Option<&Path>) {

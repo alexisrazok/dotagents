@@ -5,14 +5,15 @@ mod unify;
 use clap::{Parser, Subcommand};
 use compiler::{
     check_drift, check_skills_drift, clean_generated, compile_skills, compile_targets,
-    compile_targets_with_options, estimate_tokens, find_literal_secrets, import_existing,
-    init_workspace, lint_workspace, load_config, load_state, sync_skills, targets_include,
-    update_git_exclude, validate_targets, write_generated, ALL_TARGETS,
+    compile_targets_with_options, ensure_no_literal_secrets, estimate_tokens, find_literal_secrets,
+    import_existing, init_workspace, lint_workspace, load_config, load_state, save_state,
+    sync_skills_with_state, targets_include, update_git_exclude, validate_targets,
+    write_generated_with_state, DotagentsState, ALL_TARGETS,
 };
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use sync::smart_sync_with_options;
+use sync::smart_sync_with_state;
 use unify::run_unify;
 
 #[derive(Parser, Debug)]
@@ -93,10 +94,17 @@ fn parse_targets(raw: &str) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
-fn sync_git_exclude_from_state(root: &std::path::Path) -> Result<(), String> {
-    let state = load_state(root);
+fn sync_git_exclude_with_state(
+    root: &std::path::Path,
+    state: &DotagentsState,
+) -> Result<(), String> {
     let paths: Vec<String> = state.files.keys().cloned().collect();
     update_git_exclude(root, &paths)
+}
+
+fn sync_git_exclude_from_state(root: &std::path::Path) -> Result<(), String> {
+    let state = load_state(root);
+    sync_git_exclude_with_state(root, &state)
 }
 
 fn run(cli: Cli) -> Result<i32, String> {
@@ -133,16 +141,27 @@ fn run(cli: Cli) -> Result<i32, String> {
             let mut writer = stdout.lock();
             let summary = run_unify(&root, auto, &mut reader, &mut writer)?;
             let files = compile_targets(&root, &tlist, &home, is_windows)?;
-            let written = write_generated(&root, &files, targets_include(&tlist, "cursor"))?;
-            let skill_paths = sync_skills(&root, &tlist)?;
+            let expected_skills = compile_skills(&root, &tlist)?;
+            let mut state = load_state(&root);
+            let (written, files_dirty) = write_generated_with_state(
+                &root,
+                &files,
+                targets_include(&tlist, "cursor"),
+                &mut state,
+            )?;
+            let (skill_sync, skills_dirty) =
+                sync_skills_with_state(&root, &tlist, &expected_skills, &mut state)?;
+            if files_dirty || skills_dirty {
+                save_state(&root, &state)?;
+            }
             let config = load_config(&root)?;
             if config.git_exclude {
-                sync_git_exclude_from_state(&root)?;
+                sync_git_exclude_with_state(&root, &state)?;
             }
             println!(
                 "Backup guardado en: {}\nRegenerados {} archivos sincronizados.",
                 summary.backup_dir,
-                written + skill_paths.len()
+                written + skill_sync.paths.len()
             );
             Ok(0)
         }
@@ -204,14 +223,25 @@ fn run(cli: Cli) -> Result<i32, String> {
                 }
             }
 
-            let n = write_generated(&root, &files, targets_include(&tlist, "cursor"))?;
-            let skill_paths = sync_skills(&root, &tlist)?;
+            ensure_no_literal_secrets(&root)?;
+            let mut state = load_state(&root);
+            let (n, files_dirty) = write_generated_with_state(
+                &root,
+                &files,
+                targets_include(&tlist, "cursor"),
+                &mut state,
+            )?;
+            let (skill_sync, skills_dirty) =
+                sync_skills_with_state(&root, &tlist, &expected_skills, &mut state)?;
+            if files_dirty || skills_dirty {
+                save_state(&root, &state)?;
+            }
             if git_exclude || config.git_exclude {
-                sync_git_exclude_from_state(&root)?;
+                sync_git_exclude_with_state(&root, &state)?;
             }
             println!(
                 "Generated {} files for targets: {}",
-                n + skill_paths.len(),
+                n + skill_sync.paths.len(),
                 targets
             );
             Ok(0)
@@ -223,10 +253,21 @@ fn run(cli: Cli) -> Result<i32, String> {
             vault,
         } => {
             let tlist = parse_targets(&targets)?;
-            let outcome =
-                smart_sync_with_options(&root, &tlist, &home, is_windows, from.as_deref(), vault)?;
+            let mut state = load_state(&root);
+            let (outcome, dirty) = smart_sync_with_state(
+                &root,
+                &tlist,
+                &home,
+                is_windows,
+                from.as_deref(),
+                vault,
+                &mut state,
+            )?;
+            if dirty {
+                save_state(&root, &state)?;
+            }
             if git_exclude || (outcome.mode != "up-to-date" && load_config(&root)?.git_exclude) {
-                sync_git_exclude_from_state(&root)?;
+                sync_git_exclude_with_state(&root, &state)?;
             }
             match outcome.mode.as_str() {
                 "up-to-date" => println!("All agent configs are already in sync."),

@@ -1,4 +1,6 @@
-use crate::compiler::{init_workspace, parse_codex_mcp_servers, McpManifest, McpServerSpec};
+use crate::compiler::{
+    init_workspace, parse_codex_mcp_servers, reject_path_symlinks, McpManifest, McpServerSpec,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Write};
@@ -381,7 +383,7 @@ fn collect_existing_modular_rules(rules_dir: &Path) -> HashSet<String> {
             continue;
         }
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if fname == "general.md" || fname == "unified.md" || fname.starts_with("agent-") {
+        if fname == "general.md" || fname == "unified.md" {
             continue;
         }
         if let Ok(raw) = fs::read_to_string(&p) {
@@ -444,6 +446,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
     let (rules, mcp_candidates, existing_files, md_rule_files_count) =
         collect_existing_sources(root);
     let base = init_workspace(root)?;
+    let rules_dir = reject_path_symlinks(root, ".dotagents/rules")?;
 
     // Backup existing files into timestamped directory before modifying anything
     let backup_dir = create_backup_dir(&base);
@@ -467,6 +470,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
     }
 
     let mut shared_rules: Vec<String> = Vec::new();
+    let mut shared_normalized: HashSet<String> = HashSet::new();
     let mut scoped_rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut excluded_normalized: HashSet<String> = HashSet::new();
 
@@ -512,6 +516,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
             match choice.as_str() {
                 "2" => {
                     shared_rules.push(b.text.clone());
+                    shared_normalized.insert(b.normalized.clone());
                     excluded_normalized.insert(a.normalized.clone());
                 }
                 "3" => {
@@ -528,6 +533,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
                 }
                 _ => {
                     shared_rules.push(a.text.clone());
+                    shared_normalized.insert(a.normalized.clone());
                     excluded_normalized.insert(b.normalized.clone());
                 }
             }
@@ -597,10 +603,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
             .iter()
             .find(|r| agent_matches_priority(&r.source_agent, priority_agent))
             .unwrap_or(&valid[0]);
-        if !shared_rules
-            .iter()
-            .any(|s| normalize_rule(s) == representative.normalized)
-        {
+        if !shared_normalized.contains(&representative.normalized) {
             // If rule appeared in only 1 agent and multiple markdown rule files exist, ask or promote
             let unique_agents: Vec<&str> = {
                 let mut v: Vec<&str> = valid.iter().map(|r| r.source_agent.as_str()).collect();
@@ -628,16 +631,19 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
                             .push(representative.text.clone());
                     }
                     "d" => {}
-                    _ => shared_rules.push(representative.text.clone()),
+                    _ => {
+                        shared_rules.push(representative.text.clone());
+                        shared_normalized.insert(representative.normalized.clone());
+                    }
                 }
             } else {
                 shared_rules.push(representative.text.clone());
+                shared_normalized.insert(representative.normalized.clone());
             }
         }
     }
 
     // Write unified rules, skipping rules already defined in modular .dotagents/rules/*.md files
-    let rules_dir = base.join("rules");
     let existing_modular = collect_existing_modular_rules(&rules_dir);
     shared_rules.retain(|r| !existing_modular.contains(&normalize_rule(r)));
     for rlist in scoped_rules.values_mut() {
@@ -647,14 +653,14 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
 
     // Remove starter general.md if we actually unified real rules or modular rules cover them
     if !shared_rules.is_empty() || !scoped_rules.is_empty() || !existing_modular.is_empty() {
-        let starter = rules_dir.join("general.md");
+        let starter = reject_path_symlinks(root, ".dotagents/rules/general.md")?;
         if starter.is_file() {
             backup_rel_file(root, &backup_dir, ".dotagents/rules/general.md")?;
             let _ = fs::remove_file(starter);
         }
     }
 
-    let unified_path = rules_dir.join("unified.md");
+    let unified_path = reject_path_symlinks(root, ".dotagents/rules/unified.md")?;
     if !shared_rules.is_empty() {
         let bullets = shared_rules
             .iter()
@@ -680,12 +686,13 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
             "---\ndescription: {} specific guidelines\ntargets: [\"{}\"]\nglobs: [\"*\"]\n---\n\n{}\n",
             agent, agent, bullets
         );
-        fs::write(rules_dir.join(format!("agent-{}.md", agent)), content)
-            .map_err(|e| e.to_string())?;
+        let agent_path =
+            reject_path_symlinks(root, &format!(".dotagents/rules/agent-{}.md", agent))?;
+        fs::write(agent_path, content).map_err(|e| e.to_string())?;
     }
 
     // Merge MCP servers, preserving existing entries in .dotagents/mcp.json
-    let mcp_path = base.join("mcp.json");
+    let mcp_path = reject_path_symlinks(root, ".dotagents/mcp.json")?;
     let mut merged_mcp = fs::read_to_string(&mcp_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<McpManifest>(&raw).ok())

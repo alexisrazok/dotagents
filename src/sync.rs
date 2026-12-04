@@ -1,6 +1,7 @@
 use crate::compiler::{
-    check_drift, compile_targets_with_options, init_workspace, join_rel, load_state, sha256_hex,
-    sync_skills, sync_skills_with_stats, targets_include, write_generated, ALL_TARGETS,
+    check_drift, compile_skills, compile_targets_with_options, ensure_no_literal_secrets,
+    init_workspace, join_rel, load_state, save_state, sha256_hex, sync_skills_with_state,
+    targets_include, write_generated_with_state, DotagentsState, GeneratedFile, ALL_TARGETS,
 };
 use crate::unify::run_unify_with_priority;
 use std::fs;
@@ -83,6 +84,23 @@ pub fn smart_sync(
     smart_sync_with_options(root, targets, home, is_windows, force_from, false)
 }
 
+fn apply_sync_outputs(
+    root: &Path,
+    targets: &[String],
+    files: &[GeneratedFile],
+    state: &mut DotagentsState,
+) -> Result<(usize, bool), String> {
+    let (written, files_dirty) =
+        write_generated_with_state(root, files, targets_include(targets, "cursor"), state)?;
+    let expected_skills = compile_skills(root, targets)?;
+    let (skill_sync, skills_dirty) =
+        sync_skills_with_state(root, targets, &expected_skills, state)?;
+    Ok((
+        written + skill_sync.paths.len(),
+        files_dirty || skills_dirty,
+    ))
+}
+
 /// Smart two-way sync:
 /// - Uses `.dotagents/.state.json` SHA-256 hashes to detect genuine target edits
 ///   (ignoring mtime-only changes from `git pull` / `git checkout`).
@@ -97,6 +115,31 @@ pub fn smart_sync_with_options(
     force_from: Option<&str>,
     vault_override: bool,
 ) -> Result<SyncOutcome, String> {
+    let mut state = load_state(root);
+    let (outcome, dirty) = smart_sync_with_state(
+        root,
+        targets,
+        home,
+        is_windows,
+        force_from,
+        vault_override,
+        &mut state,
+    )?;
+    if dirty {
+        save_state(root, &state)?;
+    }
+    Ok(outcome)
+}
+
+pub(crate) fn smart_sync_with_state(
+    root: &Path,
+    targets: &[String],
+    home: &Path,
+    is_windows: bool,
+    force_from: Option<&str>,
+    vault_override: bool,
+    state: &mut DotagentsState,
+) -> Result<(SyncOutcome, bool), String> {
     if !root.join(".dotagents").is_dir() {
         init_workspace(root)?;
     }
@@ -112,35 +155,45 @@ pub fn smart_sync_with_options(
         let mut sink = io::sink();
         let mut empty = io::empty();
         run_unify_with_priority(root, true, Some(priority), &mut empty, &mut sink)?;
+        ensure_no_literal_secrets(root)?;
         let files = compile_targets_with_options(root, targets, home, is_windows, vault_override)?;
-        let written = write_generated(root, &files, targets_include(targets, "cursor"))?;
-        let skill_files = sync_skills(root, targets)?;
-        return Ok(SyncOutcome {
-            mode: "absorbed".into(),
-            newest_source: Some(agent.to_string()),
-            files_written: written + skill_files.len(),
-        });
+        let (files_written, dirty) = apply_sync_outputs(root, targets, &files, state)?;
+        return Ok((
+            SyncOutcome {
+                mode: "absorbed".into(),
+                newest_source: Some(agent.to_string()),
+                files_written,
+            },
+            dirty,
+        ));
     }
 
+    ensure_no_literal_secrets(root)?;
     let files = compile_targets_with_options(root, targets, home, is_windows, vault_override)?;
     let drifted = check_drift(root, &files);
     if drifted.is_empty() {
-        let skill_sync = sync_skills_with_stats(root, targets)?;
+        let expected_skills = compile_skills(root, targets)?;
+        let (skill_sync, dirty) = sync_skills_with_state(root, targets, &expected_skills, state)?;
         if skill_sync.changed == 0 {
-            return Ok(SyncOutcome {
-                mode: "up-to-date".into(),
-                newest_source: None,
-                files_written: 0,
-            });
+            return Ok((
+                SyncOutcome {
+                    mode: "up-to-date".into(),
+                    newest_source: None,
+                    files_written: 0,
+                },
+                dirty,
+            ));
         }
-        return Ok(SyncOutcome {
-            mode: "forward".into(),
-            newest_source: None,
-            files_written: skill_sync.changed,
-        });
+        return Ok((
+            SyncOutcome {
+                mode: "forward".into(),
+                newest_source: None,
+                files_written: skill_sync.changed,
+            },
+            dirty,
+        ));
     }
 
-    let state = load_state(root);
     let base_mt = dotagents_mtime(root);
     let mut newer_target: Option<(String, SystemTime)> = None;
 
@@ -175,22 +228,27 @@ pub fn smart_sync_with_options(
         let mut sink = io::sink();
         let mut empty = io::empty();
         run_unify_with_priority(root, true, priority, &mut empty, &mut sink)?;
+        ensure_no_literal_secrets(root)?;
         let refreshed =
             compile_targets_with_options(root, targets, home, is_windows, vault_override)?;
-        let written = write_generated(root, &refreshed, targets_include(targets, "cursor"))?;
-        let skill_files = sync_skills(root, targets)?;
-        return Ok(SyncOutcome {
-            mode: "absorbed".into(),
-            newest_source: Some(newest_rel),
-            files_written: written + skill_files.len(),
-        });
+        let (files_written, dirty) = apply_sync_outputs(root, targets, &refreshed, state)?;
+        return Ok((
+            SyncOutcome {
+                mode: "absorbed".into(),
+                newest_source: Some(newest_rel),
+                files_written,
+            },
+            dirty,
+        ));
     }
 
-    let written = write_generated(root, &files, targets_include(targets, "cursor"))?;
-    let skill_files = sync_skills(root, targets)?;
-    Ok(SyncOutcome {
-        mode: "forward".into(),
-        newest_source: None,
-        files_written: written + skill_files.len(),
-    })
+    let (files_written, dirty) = apply_sync_outputs(root, targets, &files, state)?;
+    Ok((
+        SyncOutcome {
+            mode: "forward".into(),
+            newest_source: None,
+            files_written,
+        },
+        dirty,
+    ))
 }

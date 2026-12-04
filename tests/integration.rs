@@ -6,10 +6,10 @@ mod sync;
 mod unify;
 
 use compiler::{
-    check_drift, clean_generated, compile_targets, estimate_tokens, find_literal_secrets,
-    import_existing, init_workspace, lint_workspace, load_config, parse_frontmatter,
-    sanitize_rule_name, sha256_hex, sync_skills, targets_include, update_git_exclude,
-    validate_targets, write_generated, ALL_TARGETS,
+    check_drift, clean_generated, compile_targets, compile_targets_with_options, estimate_tokens,
+    find_literal_secrets, import_existing, init_workspace, lint_workspace, load_config, load_rules,
+    parse_frontmatter, sanitize_rule_name, sha256_hex, sync_skills, targets_include,
+    update_git_exclude, validate_targets, write_generated, ALL_TARGETS,
 };
 use std::fs;
 use std::io::Cursor;
@@ -773,9 +773,13 @@ fn check_and_lint_reject_literal_secrets_but_allow_references() {
     let findings = find_literal_secrets(root).unwrap();
     assert_eq!(findings.len(), 2);
 
-    // generate --check must fail with exit code 1
+    // generate must also fail and block writing .mcp.json when literal secrets are present
     let gen_first = run_cli(root, &["generate"]);
-    assert!(gen_first.status.success());
+    assert!(!gen_first.status.success());
+    let gen_stderr = String::from_utf8_lossy(&gen_first.stderr);
+    assert!(gen_stderr.contains("sk-"));
+    assert!(gen_stderr.contains("ghp_"));
+    assert!(!root.join(".mcp.json").exists());
 
     let check_out = run_cli(root, &["generate", "--check"]);
     assert!(!check_out.status.success());
@@ -1124,4 +1128,216 @@ fn git_exclude_preserves_other_targets_on_subset_generate_and_init() {
     assert!(exclude.contains("CLAUDE.md"));
     assert!(exclude.contains("AGENTS.md"));
     assert!(exclude.contains("GEMINI.md"));
+}
+
+#[cfg(unix)]
+#[test]
+fn write_generated_rejects_cursor_rules_symlink_when_zero_cursor_rules() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("keep.mdc"), "do not delete").unwrap();
+
+    fs::create_dir_all(root.join(".cursor")).unwrap();
+    symlink(outside.path(), root.join(".cursor/rules")).unwrap();
+
+    let err = write_generated(root, &[], true).unwrap_err();
+    assert!(err.contains("symlink"));
+    assert!(outside.path().join("keep.mdc").is_file());
+}
+
+#[test]
+fn remote_mcp_with_secret_in_url_or_headers_errors_without_vault() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{
+  "mcpServers": {
+    "remote_url": {
+      "url": "https://example.com/mcp?token=secret://URL_TOK"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let err_url = compile_targets_with_options(
+        root,
+        &["claude".to_string()],
+        &PathBuf::from("/home/u"),
+        false,
+        false,
+    )
+    .unwrap_err();
+    assert!(err_url.contains("cannot be wrapped with agent-vault"));
+
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{
+  "mcpServers": {
+    "remote_hdr": {
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer secret://HDR_TOK" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let err_hdr = compile_targets_with_options(
+        root,
+        &["claude".to_string()],
+        &PathBuf::from("/home/u"),
+        false,
+        false,
+    )
+    .unwrap_err();
+    assert!(err_hdr.contains("cannot be wrapped with agent-vault"));
+}
+
+#[test]
+fn sync_blocks_literal_secret_in_mcp_json() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{
+  "mcpServers": {
+    "bad": {
+      "command": "npx",
+      "args": ["srv"],
+      "env": { "TOKEN": "ghp_1234567890abcdef" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let sync_out = run_cli(root, &["sync"]);
+    assert!(!sync_out.status.success());
+    let stderr = String::from_utf8_lossy(&sync_out.stderr);
+    assert!(stderr.contains("ghp_"));
+    assert!(!root.join(".mcp.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn load_rules_rejects_symlink_rule_file() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    let outside = TempDir::new().unwrap();
+    let secret_file = outside.path().join("outside.md");
+    fs::write(&secret_file, "- Outside rule").unwrap();
+    symlink(&secret_file, root.join(".dotagents/rules/foo.md")).unwrap();
+
+    let err = load_rules(root).unwrap_err();
+    assert!(err.contains("symlink"));
+}
+
+#[test]
+fn smart_sync_does_not_promote_agent_scoped_rules_to_unified() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let home = PathBuf::from("/home/u");
+    let targets = vec!["all".to_string()];
+    init_workspace(root).unwrap();
+
+    fs::write(
+        root.join(".dotagents/rules/agent-claude.md"),
+        "---\ndescription: Claude only\ntargets: [\"claude\"]\nglobs: [\"*\"]\n---\n\n- Use Claude specific tool.\n",
+    )
+    .unwrap();
+
+    let initial = compile_targets(root, &targets, &home, false).unwrap();
+    write_generated(root, &initial, true).unwrap();
+
+    // Edit CLAUDE.md with a new rule while keeping the agent-claude.md rule
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let claude_path = root.join("CLAUDE.md");
+    let mut claude_content = fs::read_to_string(&claude_path).unwrap();
+    claude_content.push_str("\n- New shared guideline from Claude.\n");
+    fs::write(&claude_path, claude_content).unwrap();
+
+    let outcome = smart_sync(root, &targets, &home, false, None).unwrap();
+    assert_eq!(outcome.mode, "absorbed");
+
+    let unified = fs::read_to_string(root.join(".dotagents/rules/unified.md")).unwrap();
+    assert!(unified.contains("New shared guideline from Claude."));
+    assert!(!unified.contains("Use Claude specific tool."));
+
+    let agents_md = fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert!(!agents_md.contains("Use Claude specific tool."));
+}
+
+#[test]
+fn frontmatter_description_with_colon_is_quoted_and_roundtrips() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let home = PathBuf::from("/home/u");
+
+    fs::create_dir_all(root.join(".cursor/rules")).unwrap();
+    fs::write(
+        root.join(".cursor/rules/api.mdc"),
+        "---\ndescription: \"API: v2 guidelines\"\nglobs: *.rs\nalwaysApply: false\n---\n\n- Validate inputs.\n",
+    )
+    .unwrap();
+
+    let imported = import_existing(root).unwrap();
+    assert_eq!(imported, 1);
+
+    let imported_md =
+        fs::read_to_string(root.join(".dotagents/rules/imported-cursor-api.md")).unwrap();
+    assert!(imported_md.contains("description: \"API: v2 guidelines\""));
+
+    let files = compile_targets(root, &["cursor".to_string()], &home, false).unwrap();
+    let mdc = files
+        .iter()
+        .find(|f| f.rel_path == ".cursor/rules/imported-cursor-api.mdc")
+        .unwrap();
+    assert!(mdc.content.contains("description: \"API: v2 guidelines\""));
+    let parsed = parse_frontmatter(&mdc.content, "api");
+    assert_eq!(parsed.description, "API: v2 guidelines");
+}
+
+#[test]
+fn windows_mcp_wrapping_handles_cmd_suffix_and_case_insensitivity() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{
+  "mcpServers": {
+    "upper": { "command": "NPX", "args": ["-y", "pkg1"] },
+    "cmd_ext": { "command": "npx.cmd", "args": ["-y", "pkg2"] }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let files = compile_targets(
+        root,
+        &["claude".to_string()],
+        &PathBuf::from("C:\\Users\\u"),
+        true,
+    )
+    .unwrap();
+    let mcp = files.iter().find(|f| f.rel_path == ".mcp.json").unwrap();
+    let val: serde_json::Value = serde_json::from_str(&mcp.content).unwrap();
+    assert_eq!(val["mcpServers"]["upper"]["command"], "cmd");
+    assert_eq!(val["mcpServers"]["upper"]["args"][0], "/c");
+    assert_eq!(val["mcpServers"]["upper"]["args"][1], "NPX");
+    assert_eq!(val["mcpServers"]["cmd_ext"]["command"], "cmd");
+    assert_eq!(val["mcpServers"]["cmd_ext"]["args"][0], "/c");
+    assert_eq!(val["mcpServers"]["cmd_ext"]["args"][1], "npx.cmd");
 }
