@@ -7,7 +7,7 @@ mod unify;
 
 use compiler::{
     check_drift, clean_generated, compile_targets, compile_targets_with_options, estimate_tokens,
-    find_literal_secrets, import_existing, init_workspace, lint_workspace, load_config, load_rules,
+    find_literal_secrets, import_existing, init_workspace, lint_workspace, load_config,
     parse_frontmatter, sanitize_rule_name, sha256_hex, sync_skills, targets_include,
     update_git_exclude, validate_targets, write_generated, ALL_TARGETS,
 };
@@ -1239,7 +1239,7 @@ fn load_rules_rejects_symlink_rule_file() {
     fs::write(&secret_file, "- Outside rule").unwrap();
     symlink(&secret_file, root.join(".dotagents/rules/foo.md")).unwrap();
 
-    let err = load_rules(root).unwrap_err();
+    let err = compiler::load_rules(root).unwrap_err();
     assert!(err.contains("symlink"));
 }
 
