@@ -6,8 +6,10 @@ mod sync;
 mod unify;
 
 use compiler::{
-    check_drift, compile_targets, import_existing, init_workspace, parse_frontmatter,
-    sanitize_rule_name, targets_include, validate_targets, write_generated, ALL_TARGETS,
+    check_drift, clean_generated, compile_targets, estimate_tokens, find_literal_secrets,
+    import_existing, init_workspace, lint_workspace, load_config, parse_frontmatter,
+    sanitize_rule_name, sha256_hex, sync_skills, targets_include, update_git_exclude,
+    validate_targets, write_generated, ALL_TARGETS,
 };
 use std::fs;
 use std::io::Cursor;
@@ -512,4 +514,565 @@ fn extract_rules_ignores_unclosed_horizontal_rule() {
     assert_eq!(rules.len(), 2);
     assert_eq!(rules[0].text, "Always keep tests green.");
     assert_eq!(rules[1].text, "Never commit secrets.");
+}
+
+fn run_cli(root: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_dotagents"))
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn sha256_matches_standard_vectors() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn git_exclude_adds_untracked_only_and_cleans_obsolete() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // Initialize git repo and track CLAUDE.md
+    let git_init = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    fs::write(root.join("CLAUDE.md"), "tracked").unwrap();
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["add", "CLAUDE.md"])
+        .output()
+        .unwrap();
+
+    // Pre-existing user rule in .git/info/exclude must be preserved
+    let exclude_path = root.join(".git/info/exclude");
+    fs::write(&exclude_path, "*.log\n").unwrap();
+
+    init_workspace(root).unwrap();
+    fs::write(
+        root.join(".dotagents/config.toml"),
+        "git_exclude = true\n",
+    )
+    .unwrap();
+    assert!(load_config(root).unwrap().git_exclude);
+
+    let out = run_cli(root, &["generate", "--targets", "claude,codex"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let exclude = fs::read_to_string(&exclude_path).unwrap();
+    assert!(exclude.contains("*.log"));
+    assert!(exclude.contains("# dotagents:start"));
+    assert!(exclude.contains(".dotagents/"));
+    assert!(exclude.contains("AGENTS.md"));
+    // CLAUDE.md is tracked by git, so it must NOT be added to .git/info/exclude
+    assert!(!exclude.contains("CLAUDE.md"));
+
+    // Updating exclude with fewer paths prunes obsolete entries (AGENTS.md)
+    update_git_exclude(root, &["GEMINI.md".to_string()]).unwrap();
+    let exclude2 = fs::read_to_string(&exclude_path).unwrap();
+    assert!(!exclude2.contains("AGENTS.md"));
+    assert!(exclude2.contains("GEMINI.md"));
+}
+
+#[test]
+fn sync_and_prune_skills_respecting_targets_and_symlinks() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    let s1 = root.join(".dotagents/skills/my-skill/scripts");
+    fs::create_dir_all(&s1).unwrap();
+    fs::write(
+        root.join(".dotagents/skills/my-skill/SKILL.md"),
+        "---\ndescription: My skill\ntargets: [\"claude\", \"cursor\"]\n---\n\n# My Skill\n",
+    )
+    .unwrap();
+    fs::write(s1.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+
+    let s2 = root.join(".dotagents/skills/all-skill");
+    fs::create_dir_all(&s2).unwrap();
+    fs::write(s2.join("SKILL.md"), "# All Skill\n").unwrap();
+
+    let targets = vec!["all".to_string()];
+    let synced = sync_skills(root, &targets).unwrap();
+    assert!(synced.contains(&".claude/skills/my-skill/SKILL.md".to_string()));
+    assert!(synced.contains(&".claude/skills/my-skill/scripts/run.sh".to_string()));
+    assert!(synced.contains(&".cursor/skills/my-skill/SKILL.md".to_string()));
+    assert!(!root.join(".codex/skills/my-skill").exists());
+    assert!(root.join(".codex/skills/all-skill/SKILL.md").is_file());
+    assert!(root.join(".gemini/skills/all-skill/SKILL.md").is_file());
+    assert!(root.join(".agents/skills/all-skill/SKILL.md").is_file());
+
+    // Remove my-skill and subfile, verify pruning
+    fs::remove_dir_all(root.join(".dotagents/skills/my-skill")).unwrap();
+    sync_skills(root, &targets).unwrap();
+    assert!(!root.join(".claude/skills/my-skill").exists());
+    assert!(!root.join(".cursor/skills/my-skill").exists());
+    assert!(root.join(".codex/skills/all-skill/SKILL.md").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_skills_refuses_symlinks() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    fs::create_dir_all(root.join(".dotagents/skills/demo")).unwrap();
+    fs::write(root.join(".dotagents/skills/demo/SKILL.md"), "# Demo\n").unwrap();
+
+    fs::create_dir_all(root.join(".claude/skills/demo")).unwrap();
+    let outside = root.join("outside.txt");
+    fs::write(&outside, "secret").unwrap();
+    symlink(&outside, root.join(".claude/skills/demo/SKILL.md")).unwrap();
+
+    let err = sync_skills(root, &["claude".to_string()]).unwrap_err();
+    assert!(err.contains("Refusing to overwrite symlink"));
+}
+
+#[test]
+fn agent_vault_wraps_secret_env_and_preserves_plain_env() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_TOKEN": "secret://GITHUB_TOKEN",
+        "LOG_LEVEL": "debug"
+      }
+    },
+    "plain": {
+      "command": "uvx",
+      "args": ["mcp-server-git"]
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let home = PathBuf::from("/home/alice");
+    let files = compile_targets(root, &["all".to_string()], &home, false).unwrap();
+
+    let mcp = files.iter().find(|f| f.rel_path == ".mcp.json").unwrap();
+    let val: serde_json::Value = serde_json::from_str(&mcp.content).unwrap();
+    assert_eq!(val["mcpServers"]["github"]["command"], "agent-vault");
+    assert_eq!(
+        val["mcpServers"]["github"]["args"],
+        serde_json::json!([
+            "run",
+            "--env",
+            "GITHUB_TOKEN=secret://GITHUB_TOKEN",
+            "--",
+            "npx",
+            "-y",
+            "@modelcontextprotocol/server-github"
+        ])
+    );
+    assert_eq!(val["mcpServers"]["github"]["env"]["LOG_LEVEL"], "debug");
+    assert!(val["mcpServers"]["github"]["env"]["GITHUB_TOKEN"].is_null());
+    // Without vault_wrap, plain server stays unwrapped
+    assert_eq!(val["mcpServers"]["plain"]["command"], "uvx");
+
+    let codex = files
+        .iter()
+        .find(|f| f.rel_path == ".codex/config.toml")
+        .unwrap();
+    assert!(codex.content.contains("command = \"agent-vault\""));
+    assert!(codex.content.contains("GITHUB_TOKEN=secret://GITHUB_TOKEN"));
+
+    // With vault_wrap = true in config.toml, even plain server is wrapped
+    fs::write(root.join(".dotagents/config.toml"), "vault_wrap = true\n").unwrap();
+    let files_wrapped = compile_targets(root, &["claude".to_string()], &home, false).unwrap();
+    let mcp_w = files_wrapped
+        .iter()
+        .find(|f| f.rel_path == ".mcp.json")
+        .unwrap();
+    let val_w: serde_json::Value = serde_json::from_str(&mcp_w.content).unwrap();
+    assert_eq!(val_w["mcpServers"]["plain"]["command"], "agent-vault");
+}
+
+#[test]
+fn check_and_lint_reject_literal_secrets_but_allow_references() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    // References are allowed
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{"mcpServers":{"ok":{"command":"npx","args":["srv"],"env":{"A":"secret://MY_KEY","B":"${ENV_VAR}"}}}}"#,
+    )
+    .unwrap();
+    assert!(find_literal_secrets(root).unwrap().is_empty());
+
+    // Literal secret in env or headers must be flagged
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{
+  "mcpServers": {
+    "bad_env": {
+      "command": "npx",
+      "args": ["srv"],
+      "env": { "OPENAI_API_KEY": "sk-proj-1234567890" }
+    },
+    "bad_hdr": {
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ghp_abcdef123456" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let findings = find_literal_secrets(root).unwrap();
+    assert_eq!(findings.len(), 2);
+
+    // generate --check must fail with exit code 1
+    let gen_first = run_cli(root, &["generate"]);
+    assert!(gen_first.status.success());
+
+    let check_out = run_cli(root, &["generate", "--check"]);
+    assert!(!check_out.status.success());
+    let stderr = String::from_utf8_lossy(&check_out.stderr);
+    assert!(stderr.contains("sk-"));
+    assert!(stderr.contains("ghp_"));
+
+    let lint_out = run_cli(root, &["lint"]);
+    assert!(!lint_out.status.success());
+}
+
+#[test]
+fn smart_sync_uses_sha256_state_and_ignores_mtime_only_changes() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let home = PathBuf::from("/home/u");
+    let targets = vec!["all".to_string()];
+
+    init_workspace(root).unwrap();
+    let files = compile_targets(root, &targets, &home, false).unwrap();
+    write_generated(root, &files, targets_include(&targets, "cursor")).unwrap();
+    assert!(root.join(".dotagents/.state.json").is_file());
+
+    // Simulate git pull updating .dotagents/rules/general.md
+    fs::write(
+        root.join(".dotagents/rules/general.md"),
+        "---\ndescription: Updated via git pull\ntargets: [\"*\"]\nglobs: [\"*\"]\n---\n\n- New rule from upstream.\n",
+    )
+    .unwrap();
+
+    // Simulate git checkout touching CLAUDE.md mtime without changing its generated content
+    thread::sleep(Duration::from_millis(50));
+    let old_claude = fs::read_to_string(root.join("CLAUDE.md")).unwrap();
+    fs::write(root.join("CLAUDE.md"), old_claude).unwrap();
+
+    // smart_sync must NOT absorb old CLAUDE.md; it must forward-sync the upstream rule!
+    let outcome = smart_sync(root, &targets, &home, false, None).unwrap();
+    assert_eq!(outcome.mode, "forward");
+    let new_claude = fs::read_to_string(root.join("CLAUDE.md")).unwrap();
+    assert!(new_claude.contains("New rule from upstream."));
+}
+
+#[test]
+fn clean_removes_generated_files_state_and_git_exclude() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["init"])
+        .output()
+        .unwrap();
+
+    let gen_out = run_cli(root, &["init", "--git-exclude"]);
+    assert!(gen_out.status.success());
+    let gen2 = run_cli(root, &["generate"]);
+    assert!(gen2.status.success());
+
+    assert!(root.join("CLAUDE.md").is_file());
+    assert!(root.join(".dotagents/.state.json").is_file());
+    let exclude_before = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert!(exclude_before.contains("# dotagents:start"));
+
+    let clean_out = run_cli(root, &["clean"]);
+    assert!(clean_out.status.success());
+
+    assert!(!root.join("CLAUDE.md").exists());
+    assert!(!root.join("AGENTS.md").exists());
+    assert!(!root.join(".dotagents/.state.json").exists());
+    let exclude_after = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert!(!exclude_after.contains("# dotagents:start"));
+    // .dotagents/rules is preserved
+    assert!(root.join(".dotagents/rules/general.md").is_file());
+    assert_eq!(clean_generated(root).unwrap(), 0);
+}
+
+#[test]
+fn lint_reports_token_budget_and_generate_warns() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    fs::write(root.join(".dotagents/config.toml"), "warn_tokens = 10\n").unwrap();
+    fs::write(
+        root.join(".dotagents/rules/general.md"),
+        "---\ndescription: Long rule\ntargets: [\"*\"]\n---\n\n- This rule has enough words to easily exceed ten estimated tokens.\n",
+    )
+    .unwrap();
+
+    assert!(estimate_tokens("hello world!") > 0);
+    let report = lint_workspace(
+        root,
+        &["claude".to_string()],
+        &PathBuf::from("/home/u"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.warn_tokens, 10);
+    assert!(report.rule_tokens[0].1 > 10);
+    assert!(report.file_tokens[0].1 > 10);
+    assert!(report.secret_findings.is_empty());
+
+    let out = run_cli(root, &["generate", "--targets", "claude"]);
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("exceeds warn_tokens=10"));
+}
+
+#[test]
+fn clean_rejects_path_traversal_in_state() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    let outside = root.parent().unwrap().join("outside_victim.txt");
+    fs::write(&outside, "keep me").unwrap();
+
+    fs::write(
+        root.join(".dotagents/.state.json"),
+        r#"{"files":{"../outside_victim.txt":"deadbeef"}}"#,
+    )
+    .unwrap();
+
+    let err = clean_generated(root).unwrap_err();
+    assert!(err.contains("Invalid path segment"));
+    assert!(outside.is_file());
+    let _ = fs::remove_file(&outside);
+}
+
+#[test]
+fn write_generated_rejects_parent_symlink() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        init_workspace(root).unwrap();
+
+        let outside_dir = TempDir::new().unwrap();
+        symlink(outside_dir.path(), root.join(".cursor")).unwrap();
+
+        let files = compile_targets(root, &["cursor".to_string()], &PathBuf::from("/home/u"), false)
+            .unwrap();
+        let err = write_generated(root, &files, true).unwrap_err();
+        assert!(err.contains("Refusing to overwrite symlink"));
+    }
+}
+
+#[test]
+fn find_literal_secrets_detects_args_url_and_mixed_placeholders() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{
+  "mcpServers": {
+    "mixed_env": {
+      "command": "npx",
+      "args": ["srv", "--token=glpat-secret123"],
+      "env": { "KEY": "${DUMMY} sk-ant-real-secret" }
+    },
+    "bad_url": {
+      "url": "https://user:gho_secret456@example.com/mcp"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let findings = find_literal_secrets(root).unwrap();
+    assert_eq!(findings.len(), 3);
+    assert!(findings.iter().any(|f| f.contains("args[1]") && f.contains("glpat-")));
+    assert!(findings.iter().any(|f| f.contains("env 'KEY'") && f.contains("sk-ant-")));
+    assert!(findings.iter().any(|f| f.contains("url") && f.contains("gho_")));
+}
+
+#[test]
+fn clean_preserves_other_keys_in_codex_config_toml() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    fs::create_dir_all(root.join(".codex")).unwrap();
+    fs::write(
+        root.join(".codex/config.toml"),
+        "model = \"gpt-5\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{"mcpServers":{"demo":{"command":"npx","args":["-y","demo"]}}}"#,
+    )
+    .unwrap();
+
+    let files = compile_targets(root, &["codex".to_string()], &PathBuf::from("/home/u"), false)
+        .unwrap();
+    write_generated(root, &files, false).unwrap();
+
+    let before = fs::read_to_string(root.join(".codex/config.toml")).unwrap();
+    assert!(before.contains("model = \"gpt-5\""));
+    assert!(before.contains("[mcp_servers.demo]"));
+
+    clean_generated(root).unwrap();
+
+    let after = fs::read_to_string(root.join(".codex/config.toml")).unwrap();
+    assert!(after.contains("model = \"gpt-5\""));
+    assert!(!after.contains("mcp_servers"));
+}
+
+#[test]
+fn smart_sync_reports_change_when_pruning_deleted_skill() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    let skill_dir = root.join(".dotagents/skills/temp-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(skill_dir.join("SKILL.md"), "---\ntargets: [\"claude\"]\n---\nHello\n").unwrap();
+
+    let targets = vec!["claude".to_string()];
+    let home = PathBuf::from("/home/u");
+    let first = smart_sync(root, &targets, &home, false, None).unwrap();
+    assert_eq!(first.mode, "forward");
+    assert!(root.join(".claude/skills/temp-skill/SKILL.md").is_file());
+
+    let second = smart_sync(root, &targets, &home, false, None).unwrap();
+    assert_eq!(second.mode, "up-to-date");
+    assert_eq!(second.files_written, 0);
+
+    // Delete the skill from .dotagents/skills/
+    fs::remove_dir_all(&skill_dir).unwrap();
+
+    let third = smart_sync(root, &targets, &home, false, None).unwrap();
+    assert_eq!(third.mode, "forward");
+    assert!(third.files_written > 0);
+    assert!(!root.join(".claude/skills/temp-skill").exists());
+}
+
+#[test]
+fn agent_vault_path_detection_and_remote_secret_error() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{
+  "mcpServers": {
+    "already_wrapped": {
+      "command": "/usr/local/bin/agent-vault",
+      "args": ["run", "--", "npx", "srv"],
+      "env": { "TOKEN": "secret://TOK" }
+    },
+    "arg_secret": {
+      "command": "npx",
+      "args": ["--token", "secret://ARG_TOK"]
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let files = compile_targets(root, &["claude".to_string()], &PathBuf::from("/home/u"), false)
+        .unwrap();
+    let mcp = files.iter().find(|f| f.rel_path == ".mcp.json").unwrap();
+    let val: serde_json::Value = serde_json::from_str(&mcp.content).unwrap();
+    assert_eq!(
+        val["mcpServers"]["already_wrapped"]["command"],
+        "/usr/local/bin/agent-vault"
+    );
+    assert_eq!(val["mcpServers"]["arg_secret"]["command"], "agent-vault");
+
+    // Remote MCP with secret:// and vault_wrap = true must error
+    fs::write(
+        root.join(".dotagents/config.toml"),
+        "vault_wrap = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".dotagents/mcp.json"),
+        r#"{
+  "mcpServers": {
+    "remote": {
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer secret://REMOTE_TOK" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let err = compile_targets(root, &["claude".to_string()], &PathBuf::from("/home/u"), false)
+        .unwrap_err();
+    assert!(err.contains("cannot be wrapped with agent-vault"));
+}
+
+#[test]
+fn git_exclude_preserves_other_targets_on_subset_generate_and_init() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let git_init = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    assert!(run_cli(root, &["init", "--git-exclude"]).status.success());
+    assert!(run_cli(root, &["generate", "--targets", "all"]).status.success());
+    assert!(run_cli(root, &["generate", "--targets", "claude", "--git-exclude"])
+        .status
+        .success());
+    assert!(run_cli(root, &["init", "--git-exclude"]).status.success());
+
+    let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains("CLAUDE.md"));
+    assert!(exclude.contains("AGENTS.md"));
+    assert!(exclude.contains("GEMINI.md"));
 }

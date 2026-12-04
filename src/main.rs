@@ -4,13 +4,15 @@ mod unify;
 
 use clap::{Parser, Subcommand};
 use compiler::{
-    check_drift, compile_targets, import_existing, init_workspace, targets_include,
-    validate_targets, write_generated, ALL_TARGETS,
+    check_drift, check_skills_drift, clean_generated, compile_skills, compile_targets,
+    compile_targets_with_options, estimate_tokens, find_literal_secrets, import_existing,
+    init_workspace, lint_workspace, load_config, load_state, sync_skills, targets_include,
+    update_git_exclude, validate_targets, write_generated, ALL_TARGETS,
 };
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use sync::smart_sync;
+use sync::smart_sync_with_options;
 use unify::run_unify;
 
 #[derive(Parser, Debug)]
@@ -30,7 +32,10 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Initialize .dotagents/ directory with starter rules and mcp.json
-    Init,
+    Init {
+        #[arg(long)]
+        git_exclude: bool,
+    },
     /// Import existing CLAUDE.md, AGENTS.md, GEMINI.md, .cursorrules, and .mcp.json
     Import,
     /// Interactive wizard to merge, deduplicate, and resolve conflicts across existing agent configs
@@ -48,6 +53,10 @@ enum Commands {
         dry_run: bool,
         #[arg(long)]
         check: bool,
+        #[arg(long)]
+        git_exclude: bool,
+        #[arg(long)]
+        vault: bool,
     },
     /// Smart sync: absorbs newer direct edits (e.g. CLAUDE.md) or regenerates from .dotagents/
     Sync {
@@ -55,7 +64,18 @@ enum Commands {
         targets: String,
         #[arg(long)]
         from: Option<String>,
+        #[arg(long)]
+        git_exclude: bool,
+        #[arg(long)]
+        vault: bool,
     },
+    /// Lint .dotagents/ rules (token budget) and mcp.json (literal secrets)
+    Lint {
+        #[arg(long, default_value = "all")]
+        targets: String,
+    },
+    /// Remove generated files tracked in .dotagents/.state.json and clean .git/info/exclude
+    Clean,
     /// Show sync/drift status of generated target files
     Status {
         #[arg(long, default_value = "all")]
@@ -73,14 +93,31 @@ fn parse_targets(raw: &str) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+fn sync_git_exclude_from_state(root: &std::path::Path) -> Result<(), String> {
+    let state = load_state(root);
+    let paths: Vec<String> = state.files.keys().cloned().collect();
+    update_git_exclude(root, &paths)
+}
+
 fn run(cli: Cli) -> Result<i32, String> {
     let root = std::fs::canonicalize(&cli.root).unwrap_or(cli.root);
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let is_windows = cfg!(windows);
 
     match cli.command {
-        Commands::Init => {
+        Commands::Init { git_exclude } => {
             let dir = init_workspace(&root)?;
+            if git_exclude {
+                let cfg_path = dir.join("config.toml");
+                if !cfg_path.exists() {
+                    std::fs::write(&cfg_path, "git_exclude = true\n")
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let config = load_config(&root)?;
+            if git_exclude || config.git_exclude {
+                sync_git_exclude_from_state(&root)?;
+            }
             println!("Initialized {}", dir.display());
             Ok(0)
         }
@@ -98,9 +135,15 @@ fn run(cli: Cli) -> Result<i32, String> {
             let summary = run_unify(&root, auto, &mut reader, &mut writer)?;
             let files = compile_targets(&root, &tlist, &home, is_windows)?;
             let written = write_generated(&root, &files, targets_include(&tlist, "cursor"))?;
+            let skill_paths = sync_skills(&root, &tlist)?;
+            let config = load_config(&root)?;
+            if config.git_exclude {
+                sync_git_exclude_from_state(&root)?;
+            }
             println!(
                 "Backup guardado en: {}\nRegenerados {} archivos sincronizados.",
-                summary.backup_dir, written
+                summary.backup_dir,
+                written + skill_paths.len()
             );
             Ok(0)
         }
@@ -108,13 +151,29 @@ fn run(cli: Cli) -> Result<i32, String> {
             targets,
             dry_run,
             check,
+            git_exclude,
+            vault,
         } => {
             let tlist = parse_targets(&targets)?;
-            let files = compile_targets(&root, &tlist, &home, is_windows)?;
+            let config = load_config(&root)?;
+            let files = compile_targets_with_options(&root, &tlist, &home, is_windows, vault)?;
+            let expected_skills = compile_skills(&root, &tlist)?;
+
             if check {
-                let drifted = check_drift(&root, &files);
+                let secrets = find_literal_secrets(&root)?;
+                if !secrets.is_empty() {
+                    for s in &secrets {
+                        eprintln!("Error: {}", s);
+                    }
+                    return Ok(1);
+                }
+                let mut drifted = check_drift(&root, &files);
+                drifted.extend(check_skills_drift(&root, &expected_skills));
                 if drifted.is_empty() {
-                    println!("All {} generated files are up to date.", files.len());
+                    println!(
+                        "All {} generated files are up to date.",
+                        files.len() + expected_skills.len()
+                    );
                     return Ok(0);
                 }
                 eprintln!("Drift detected in:");
@@ -124,19 +183,61 @@ fn run(cli: Cli) -> Result<i32, String> {
                 return Ok(1);
             }
             if dry_run {
-                println!("Dry run ({} files):", files.len());
+                println!(
+                    "Dry run ({} files):",
+                    files.len() + expected_skills.len()
+                );
                 for f in &files {
                     println!("  -> {}", f.rel_path);
                 }
+                for sf in &expected_skills {
+                    println!("  -> {}", sf.rel_path);
+                }
                 return Ok(0);
             }
+
+            if config.warn_tokens > 0 {
+                for gf in &files {
+                    let tokens = estimate_tokens(&gf.content);
+                    if tokens > config.warn_tokens {
+                        eprintln!(
+                            "Warning: {} is ~{} tokens (exceeds warn_tokens={})",
+                            gf.rel_path, tokens, config.warn_tokens
+                        );
+                    }
+                }
+            }
+
             let n = write_generated(&root, &files, targets_include(&tlist, "cursor"))?;
-            println!("Generated {} files for targets: {}", n, targets);
+            let skill_paths = sync_skills(&root, &tlist)?;
+            if git_exclude || config.git_exclude {
+                sync_git_exclude_from_state(&root)?;
+            }
+            println!(
+                "Generated {} files for targets: {}",
+                n + skill_paths.len(),
+                targets
+            );
             Ok(0)
         }
-        Commands::Sync { targets, from } => {
+        Commands::Sync {
+            targets,
+            from,
+            git_exclude,
+            vault,
+        } => {
             let tlist = parse_targets(&targets)?;
-            let outcome = smart_sync(&root, &tlist, &home, is_windows, from.as_deref())?;
+            let outcome = smart_sync_with_options(
+                &root,
+                &tlist,
+                &home,
+                is_windows,
+                from.as_deref(),
+                vault,
+            )?;
+            if git_exclude || (outcome.mode != "up-to-date" && load_config(&root)?.git_exclude) {
+                sync_git_exclude_from_state(&root)?;
+            }
             match outcome.mode.as_str() {
                 "up-to-date" => println!("All agent configs are already in sync."),
                 "absorbed" => println!(
@@ -151,14 +252,55 @@ fn run(cli: Cli) -> Result<i32, String> {
             }
             Ok(0)
         }
+        Commands::Lint { targets } => {
+            let tlist = parse_targets(&targets)?;
+            let report = lint_workspace(&root, &tlist, &home, is_windows)?;
+            println!("Rules token budget (warn_tokens={}):", report.warn_tokens);
+            for (name, tokens) in &report.rule_tokens {
+                let flag = if report.warn_tokens > 0 && *tokens > report.warn_tokens {
+                    " [WARN: exceeds budget]"
+                } else {
+                    ""
+                };
+                println!("  rule {}: ~{} tokens{}", name, tokens, flag);
+            }
+            println!("Compiled files:");
+            for (rel, tokens) in &report.file_tokens {
+                let flag = if report.warn_tokens > 0 && *tokens > report.warn_tokens {
+                    " [WARN: exceeds budget]"
+                } else {
+                    ""
+                };
+                println!("  {}: ~{} tokens{}", rel, tokens, flag);
+            }
+            if !report.secret_findings.is_empty() {
+                eprintln!("Literal credential findings in .dotagents/mcp.json:");
+                for f in &report.secret_findings {
+                    eprintln!("  - {}", f);
+                }
+                return Ok(1);
+            }
+            println!("Lint passed: no literal secrets detected.");
+            Ok(0)
+        }
+        Commands::Clean => {
+            let removed = clean_generated(&root)?;
+            println!(
+                "Cleaned {} generated files and reset .dotagents/.state.json / .git/info/exclude.",
+                removed
+            );
+            Ok(0)
+        }
         Commands::Status { targets } => {
             let tlist = parse_targets(&targets)?;
             let files = compile_targets(&root, &tlist, &home, is_windows)?;
-            let drifted = check_drift(&root, &files);
+            let expected_skills = compile_skills(&root, &tlist)?;
+            let mut drifted = check_drift(&root, &files);
+            drifted.extend(check_skills_drift(&root, &expected_skills));
             println!("Supported targets: {}", ALL_TARGETS.join(", "));
             println!(
                 "Generated files: {}, Drifted: {}",
-                files.len(),
+                files.len() + expected_skills.len(),
                 drifted.len()
             );
             for d in &drifted {

@@ -1,5 +1,6 @@
 use crate::compiler::{
-    check_drift, compile_targets, init_workspace, targets_include, write_generated, ALL_TARGETS,
+    check_drift, compile_targets_with_options, init_workspace, join_rel, load_state, sha256_hex,
+    sync_skills, sync_skills_with_stats, targets_include, write_generated, ALL_TARGETS,
 };
 use crate::unify::run_unify_with_priority;
 use std::fs;
@@ -19,10 +20,21 @@ fn latest_mtime_in_dir(dir: &Path) -> Option<SystemTime> {
     let mut best: Option<SystemTime> = None;
     for entry in entries.filter_map(|e| e.ok()) {
         let p = entry.path();
-        if p.is_file() {
-            if let Ok(mt) = fs::metadata(&p).and_then(|m| m.modified()) {
-                best = Some(best.map_or(mt, |b| b.max(mt)));
-            }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let candidate = if meta.is_dir() {
+            latest_mtime_in_dir(&p)
+        } else if meta.is_file() {
+            meta.modified().ok()
+        } else {
+            None
+        };
+        if let Some(mt) = candidate {
+            best = Some(best.map_or(mt, |b| b.max(mt)));
         }
     }
     best
@@ -30,16 +42,17 @@ fn latest_mtime_in_dir(dir: &Path) -> Option<SystemTime> {
 
 fn dotagents_mtime(root: &Path) -> Option<SystemTime> {
     let base = root.join(".dotagents");
-    let rules_mt = latest_mtime_in_dir(&base.join("rules"));
-    let mcp_mt = fs::metadata(base.join("mcp.json"))
-        .and_then(|m| m.modified())
-        .ok();
-    match (rules_mt, mcp_mt) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    let candidates = [
+        latest_mtime_in_dir(&base.join("rules")),
+        latest_mtime_in_dir(&base.join("skills")),
+        fs::metadata(base.join("mcp.json"))
+            .and_then(|m| m.modified())
+            .ok(),
+        fs::metadata(base.join("config.toml"))
+            .and_then(|m| m.modified())
+            .ok(),
+    ];
+    candidates.into_iter().flatten().max()
 }
 
 fn agent_from_source(src: &str) -> Option<&'static str> {
@@ -59,16 +72,30 @@ fn agent_from_source(src: &str) -> Option<&'static str> {
     }
 }
 
-/// Smart two-way sync:
-/// - If any drifted target file is newer than `.dotagents/` (e.g. Claude edited `CLAUDE.md` directly),
-///   absorbs changes via `unify --auto` (with backup) before regenerating all targets.
-/// - Otherwise regenerates targets from `.dotagents/`.
+#[allow(dead_code)]
 pub fn smart_sync(
     root: &Path,
     targets: &[String],
     home: &Path,
     is_windows: bool,
     force_from: Option<&str>,
+) -> Result<SyncOutcome, String> {
+    smart_sync_with_options(root, targets, home, is_windows, force_from, false)
+}
+
+/// Smart two-way sync:
+/// - Uses `.dotagents/.state.json` SHA-256 hashes to detect genuine target edits
+///   (ignoring mtime-only changes from `git pull` / `git checkout`).
+/// - If any genuinely modified target file is newer than `.dotagents/`,
+///   absorbs changes via `unify --auto` (with backup) before regenerating all targets.
+/// - Otherwise regenerates targets from `.dotagents/`.
+pub fn smart_sync_with_options(
+    root: &Path,
+    targets: &[String],
+    home: &Path,
+    is_windows: bool,
+    force_from: Option<&str>,
+    vault_override: bool,
 ) -> Result<SyncOutcome, String> {
     if !root.join(".dotagents").is_dir() {
         init_workspace(root)?;
@@ -85,33 +112,53 @@ pub fn smart_sync(
         let mut sink = io::sink();
         let mut empty = io::empty();
         run_unify_with_priority(root, true, Some(priority), &mut empty, &mut sink)?;
-        let files = compile_targets(root, targets, home, is_windows)?;
+        let files = compile_targets_with_options(root, targets, home, is_windows, vault_override)?;
         let written = write_generated(root, &files, targets_include(targets, "cursor"))?;
+        let skill_files = sync_skills(root, targets)?;
         return Ok(SyncOutcome {
             mode: "absorbed".into(),
             newest_source: Some(agent.to_string()),
-            files_written: written,
+            files_written: written + skill_files.len(),
         });
     }
 
-    let files = compile_targets(root, targets, home, is_windows)?;
+    let files = compile_targets_with_options(root, targets, home, is_windows, vault_override)?;
     let drifted = check_drift(root, &files);
     if drifted.is_empty() {
+        let skill_sync = sync_skills_with_stats(root, targets)?;
+        if skill_sync.changed == 0 {
+            return Ok(SyncOutcome {
+                mode: "up-to-date".into(),
+                newest_source: None,
+                files_written: 0,
+            });
+        }
         return Ok(SyncOutcome {
-            mode: "up-to-date".into(),
+            mode: "forward".into(),
             newest_source: None,
-            files_written: 0,
+            files_written: skill_sync.changed,
         });
     }
 
+    let state = load_state(root);
     let base_mt = dotagents_mtime(root);
     let mut newer_target: Option<(String, SystemTime)> = None;
 
     for rel in &drifted {
-        let mut p = root.to_path_buf();
-        for seg in rel.split('/') {
-            p.push(seg);
+        let Ok(p) = join_rel(root, rel) else {
+            continue;
+        };
+
+        // If .state.json has a recorded hash for this file and the disk bytes still
+        // match that hash, the file was NOT edited by an agent (e.g. only mtime changed).
+        if let Some(recorded_hash) = state.files.get(rel) {
+            if let Ok(bytes) = fs::read(&p) {
+                if sha256_hex(&bytes) == *recorded_hash {
+                    continue;
+                }
+            }
         }
+
         if let Ok(mt) = fs::metadata(&p).and_then(|m| m.modified()) {
             let is_newer = base_mt.is_none_or(|b| mt > b);
             if is_newer {
@@ -128,19 +175,22 @@ pub fn smart_sync(
         let mut sink = io::sink();
         let mut empty = io::empty();
         run_unify_with_priority(root, true, priority, &mut empty, &mut sink)?;
-        let refreshed = compile_targets(root, targets, home, is_windows)?;
+        let refreshed =
+            compile_targets_with_options(root, targets, home, is_windows, vault_override)?;
         let written = write_generated(root, &refreshed, targets_include(targets, "cursor"))?;
+        let skill_files = sync_skills(root, targets)?;
         return Ok(SyncOutcome {
             mode: "absorbed".into(),
             newest_source: Some(newest_rel),
-            files_written: written,
+            files_written: written + skill_files.len(),
         });
     }
 
     let written = write_generated(root, &files, targets_include(targets, "cursor"))?;
+    let skill_files = sync_skills(root, targets)?;
     Ok(SyncOutcome {
         mode: "forward".into(),
         newest_source: None,
-        files_written: written,
+        files_written: written + skill_files.len(),
     })
 }

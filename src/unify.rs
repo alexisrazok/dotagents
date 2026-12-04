@@ -473,7 +473,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
 
     let mut shared_rules: Vec<String> = Vec::new();
     let mut scoped_rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut excluded_normalized: Vec<String> = Vec::new();
+    let mut excluded_normalized: HashSet<String> = HashSet::new();
 
     // Resolve direct polarity conflicts first
     for group in grouped.values() {
@@ -517,7 +517,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
             match choice.as_str() {
                 "2" => {
                     shared_rules.push(b.text.clone());
-                    excluded_normalized.push(a.normalized.clone());
+                    excluded_normalized.insert(a.normalized.clone());
                 }
                 "3" => {
                     scoped_rules
@@ -528,12 +528,12 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
                         .entry(b.source_agent.clone())
                         .or_default()
                         .push(b.text.clone());
-                    excluded_normalized.push(a.normalized.clone());
-                    excluded_normalized.push(b.normalized.clone());
+                    excluded_normalized.insert(a.normalized.clone());
+                    excluded_normalized.insert(b.normalized.clone());
                 }
                 _ => {
                     shared_rules.push(a.text.clone());
-                    excluded_normalized.push(b.normalized.clone());
+                    excluded_normalized.insert(b.normalized.clone());
                 }
             }
         }
@@ -566,7 +566,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
         summary.conflicts_resolved += 1;
         match choice.as_str() {
             "2" => {
-                excluded_normalized.push(cp.a.normalized.clone());
+                excluded_normalized.insert(cp.a.normalized.clone());
             }
             "3" => {
                 scoped_rules
@@ -577,11 +577,11 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
                     .entry(cp.b.source_agent.clone())
                     .or_default()
                     .push(cp.b.text.clone());
-                excluded_normalized.push(cp.a.normalized.clone());
-                excluded_normalized.push(cp.b.normalized.clone());
+                excluded_normalized.insert(cp.a.normalized.clone());
+                excluded_normalized.insert(cp.b.normalized.clone());
             }
             _ => {
-                excluded_normalized.push(cp.b.normalized.clone());
+                excluded_normalized.insert(cp.b.normalized.clone());
             }
         }
     }
