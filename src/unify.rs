@@ -1,8 +1,9 @@
-use crate::compiler::{init_workspace, McpManifest, McpServerSpec};
-use std::collections::{BTreeMap, HashMap};
+use crate::compiler::{init_workspace, parse_codex_mcp_servers, McpManifest, McpServerSpec};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct FoundRule {
@@ -70,13 +71,54 @@ fn strip_cue(norm: &str) -> String {
     norm.to_string()
 }
 
-fn extract_rules_from_markdown(content: &str, agent: &str, file_rel: &str) -> Vec<FoundRule> {
+fn flush_rule_unit(
+    lines: &mut Vec<String>,
+    out: &mut Vec<FoundRule>,
+    agent: &str,
+    file_rel: &str,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let text = lines.join("\n").trim().to_string();
+    lines.clear();
+    if text.chars().count() < 6 {
+        return;
+    }
+    let norm = normalize_rule(&text);
+    let pol = detect_polarity(&text);
+    out.push(FoundRule {
+        source_agent: agent.to_string(),
+        source_file: file_rel.to_string(),
+        text,
+        normalized: norm,
+        polarity: pol,
+    });
+}
+
+fn strip_top_level_bullet(line: &str) -> Option<&str> {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    for prefix in ["- ", "* ", "+ "] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+pub fn extract_rules_from_markdown(content: &str, agent: &str, file_rel: &str) -> Vec<FoundRule> {
+    let normalized = content.replace("\r\n", "\n");
     let mut out = Vec::new();
     let mut in_code = false;
-    let mut skip_fm = content.starts_with("---\n");
+    let mut skip_fm =
+        normalized.starts_with("---\n") && normalized.lines().skip(1).any(|l| l.trim() == "---");
     let mut fm_lines = 0usize;
+    let mut current: Vec<String> = Vec::new();
+    let mut in_list_item = false;
 
-    for line in content.lines() {
+    for line in normalized.lines() {
         let trimmed = line.trim();
         if skip_fm {
             fm_lines += 1;
@@ -85,40 +127,50 @@ fn extract_rules_from_markdown(content: &str, agent: &str, file_rel: &str) -> Ve
             }
             continue;
         }
+        if in_code {
+            current.push(line.to_string());
+            if trimmed.starts_with("```") {
+                in_code = false;
+            }
+            continue;
+        }
         if trimmed.starts_with("```") {
-            in_code = !in_code;
+            in_code = true;
+            current.push(line.to_string());
             continue;
         }
-        if in_code || trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("<!--")
-        {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("<!--") {
+            flush_rule_unit(&mut current, &mut out, agent, file_rel);
+            in_list_item = false;
             continue;
         }
-        let clean = trimmed
-            .trim_start_matches(['-', '*', '+'])
-            .trim()
-            .to_string();
-        if clean.chars().count() < 6 {
-            continue;
+        if let Some(item_text) = strip_top_level_bullet(line) {
+            flush_rule_unit(&mut current, &mut out, agent, file_rel);
+            in_list_item = true;
+            current.push(item_text.to_string());
+        } else if in_list_item && (line.starts_with(' ') || line.starts_with('\t')) {
+            current.push(line.to_string());
+        } else {
+            if in_list_item {
+                flush_rule_unit(&mut current, &mut out, agent, file_rel);
+                in_list_item = false;
+            }
+            current.push(trimmed.to_string());
         }
-        let norm = normalize_rule(&clean);
-        let pol = detect_polarity(&clean);
-        out.push(FoundRule {
-            source_agent: agent.to_string(),
-            source_file: file_rel.to_string(),
-            text: clean,
-            normalized: norm,
-            polarity: pol,
-        });
     }
+    flush_rule_unit(&mut current, &mut out, agent, file_rel);
     out
 }
 
 type McpCandidates = BTreeMap<String, Vec<(String, McpServerSpec)>>;
 
-fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<String>) {
+fn collect_existing_sources(
+    root: &Path,
+) -> (Vec<FoundRule>, McpCandidates, Vec<String>, usize) {
     let mut rules = Vec::new();
     let mut mcp_candidates: BTreeMap<String, Vec<(String, McpServerSpec)>> = BTreeMap::new();
     let mut existing_files = Vec::new();
+    let mut md_rule_files_count = 0usize;
 
     let md_sources = [
         ("claude", "CLAUDE.md"),
@@ -135,6 +187,7 @@ fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<
         if p.is_file() {
             if let Ok(text) = fs::read_to_string(&p) {
                 existing_files.push(rel.to_string());
+                md_rule_files_count += 1;
                 rules.extend(extract_rules_from_markdown(&text, agent, rel));
             }
         }
@@ -155,6 +208,7 @@ fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<
             );
             if let Ok(text) = fs::read_to_string(&p) {
                 existing_files.push(rel.clone());
+                md_rule_files_count += 1;
                 rules.extend(extract_rules_from_markdown(&text, "cursor", &rel));
             }
         }
@@ -184,46 +238,31 @@ fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<
     let codex_toml = root.join(".codex").join("config.toml");
     if codex_toml.is_file() {
         if let Ok(raw) = fs::read_to_string(&codex_toml) {
-            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
-                if let Some(tbl) = val.get("mcp_servers").and_then(|v| v.as_table()) {
+            if let Ok(servers) = parse_codex_mcp_servers(&raw) {
+                if !servers.is_empty() {
                     existing_files.push(".codex/config.toml".into());
-                    for (name, v) in tbl {
-                        if let Some(obj) = v.as_table() {
-                            let cmd = obj
-                                .get("command")
-                                .and_then(|c| c.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let args = obj
-                                .get("args")
-                                .and_then(|a| a.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|x| x.as_str().map(String::from))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if !cmd.is_empty() {
-                                mcp_candidates.entry(name.clone()).or_default().push((
-                                    ".codex/config.toml".into(),
-                                    McpServerSpec {
-                                        command: cmd,
-                                        args,
-                                        env: BTreeMap::new(),
-                                    },
-                                ));
-                            }
-                        }
+                    for (name, spec) in servers {
+                        mcp_candidates
+                            .entry(name)
+                            .or_default()
+                            .push((".codex/config.toml".into(), spec));
                     }
                 }
             }
         }
     }
 
-    (rules, mcp_candidates, existing_files)
+    (rules, mcp_candidates, existing_files, md_rule_files_count)
 }
 
-fn find_exclusive_group_conflicts(rules: &[FoundRule]) -> Vec<ConflictPair> {
+fn agent_matches_priority(agent: &str, priority: Option<&str>) -> bool {
+    priority.is_some_and(|p| p.eq_ignore_ascii_case(agent))
+}
+
+fn find_exclusive_group_conflicts(
+    rules: &[FoundRule],
+    priority_agent: Option<&str>,
+) -> Vec<ConflictPair> {
     let groups: &[(&str, &[&str])] = &[
         ("package_manager", &["npm", "pnpm", "yarn", "bun"]),
         ("python_env", &["uv", "poetry", "pipenv"]),
@@ -232,24 +271,44 @@ fn find_exclusive_group_conflicts(rules: &[FoundRule]) -> Vec<ConflictPair> {
     ];
     let mut conflicts = Vec::new();
     for (gname, opts) in groups {
-        let mut by_opt: HashMap<&str, FoundRule> = HashMap::new();
+        let mut by_opt: BTreeMap<&str, FoundRule> = BTreeMap::new();
         for r in rules.iter().filter(|r| r.polarity == '+') {
             for opt in *opts {
                 let padded = format!(" {} ", r.normalized);
                 if padded.contains(&format!(" {} ", opt)) {
-                    by_opt.entry(*opt).or_insert_with(|| r.clone());
+                    by_opt
+                        .entry(*opt)
+                        .and_modify(|existing| {
+                            if agent_matches_priority(&r.source_agent, priority_agent)
+                                && !agent_matches_priority(&existing.source_agent, priority_agent)
+                            {
+                                *existing = r.clone();
+                            }
+                        })
+                        .or_insert_with(|| r.clone());
                 }
             }
         }
         if by_opt.len() > 1 {
             let mut vals: Vec<FoundRule> = by_opt.into_values().collect();
-            vals.sort_by(|a, b| a.source_agent.cmp(&b.source_agent));
-            if vals.len() >= 2 && vals[0].normalized != vals[1].normalized {
-                conflicts.push(ConflictPair {
-                    kind: gname.to_string(),
-                    a: vals[0].clone(),
-                    b: vals[1].clone(),
-                });
+            vals.sort_by(|a, b| {
+                let a_prio = agent_matches_priority(&a.source_agent, priority_agent);
+                let b_prio = agent_matches_priority(&b.source_agent, priority_agent);
+                b_prio
+                    .cmp(&a_prio)
+                    .then_with(|| a.source_agent.cmp(&b.source_agent))
+                    .then_with(|| a.source_file.cmp(&b.source_file))
+                    .then_with(|| a.normalized.cmp(&b.normalized))
+            });
+            let primary = &vals[0];
+            for other in vals.iter().skip(1) {
+                if primary.normalized != other.normalized {
+                    conflicts.push(ConflictPair {
+                        kind: gname.to_string(),
+                        a: primary.clone(),
+                        b: other.clone(),
+                    });
+                }
             }
         }
     }
@@ -276,34 +335,127 @@ fn prompt_choice<R: BufRead, W: Write>(
     }
 }
 
+fn create_backup_dir(base: &Path) -> std::path::PathBuf {
+    let backup_root = base.join("backup");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let ts = now.as_secs();
+    let candidate = backup_root.join(ts.to_string());
+    if !candidate.exists() {
+        return candidate;
+    }
+    let ms = now.subsec_millis();
+    let ms_candidate = backup_root.join(format!("{}-{}", ts, ms));
+    if !ms_candidate.exists() {
+        return ms_candidate;
+    }
+    let mut counter = 1usize;
+    loop {
+        let next = backup_root.join(format!("{}-{}-{}", ts, ms, counter));
+        if !next.exists() {
+            return next;
+        }
+        counter += 1;
+    }
+}
+
+fn backup_rel_file(root: &Path, backup_dir: &Path, rel: &str) -> Result<(), String> {
+    let mut src = root.to_path_buf();
+    let mut dst = backup_dir.to_path_buf();
+    for seg in rel.split('/') {
+        src.push(seg);
+        dst.push(seg);
+    }
+    if src.is_file() {
+        fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::copy(&src, &dst);
+    }
+    Ok(())
+}
+
+fn collect_existing_modular_rules(rules_dir: &Path) -> HashSet<String> {
+    let mut existing = HashSet::new();
+    let Ok(entries) = fs::read_dir(rules_dir) else {
+        return existing;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let p = entry.path();
+        if !p.is_file() || p.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if fname == "general.md" || fname == "unified.md" || fname.starts_with("agent-") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&p) {
+            for r in extract_rules_from_markdown(&raw, "dotagents", fname) {
+                existing.insert(r.normalized);
+            }
+        }
+    }
+    existing
+}
+
+fn format_rule_bullet(rule: &str) -> String {
+    if rule.starts_with("```") {
+        rule.to_string()
+    } else {
+        format!("- {}", rule)
+    }
+}
+
+fn mcp_source_matches_priority(source: &str, priority: Option<&str>) -> bool {
+    let Some(pref) = priority else {
+        return false;
+    };
+    match pref.to_ascii_lowercase().as_str() {
+        "codex" => source == ".codex/config.toml",
+        "cursor" => source == ".cursor/mcp.json",
+        "claude" | "gemini" => source == ".mcp.json",
+        _ => false,
+    }
+}
+
+fn format_mcp_spec(spec: &McpServerSpec) -> String {
+    if let Some(ref cmd) = spec.command {
+        format!("{} {}", cmd, spec.args.join(" ")).trim().to_string()
+    } else if let Some(ref url) = spec.url {
+        url.clone()
+    } else {
+        "<empty>".to_string()
+    }
+}
+
 pub fn run_unify<R: BufRead, W: Write>(
     root: &Path,
     auto_accept: bool,
     reader: &mut R,
     writer: &mut W,
 ) -> Result<UnifySummary, String> {
-    let (rules, mcp_candidates, existing_files) = collect_existing_sources(root);
+    run_unify_with_priority(root, auto_accept, None, reader, writer)
+}
+
+pub fn run_unify_with_priority<R: BufRead, W: Write>(
+    root: &Path,
+    auto_accept: bool,
+    priority_agent: Option<&str>,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<UnifySummary, String> {
+    let (rules, mcp_candidates, existing_files, md_rule_files_count) =
+        collect_existing_sources(root);
     let base = init_workspace(root)?;
 
-    // Backup existing files before modifying anything
-    let backup_dir = base.join("backup");
-    if !existing_files.is_empty() {
-        fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
-        for rel in &existing_files {
-            let mut src = root.to_path_buf();
-            let mut dst = backup_dir.clone();
-            for seg in rel.split('/') {
-                src.push(seg);
-                dst.push(seg);
-            }
-            if src.is_file() {
-                if let Some(parent) = dst.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::copy(&src, &dst);
-            }
-        }
+    // Backup existing files into timestamped directory before modifying anything
+    let backup_dir = create_backup_dir(&base);
+    for rel in &existing_files {
+        backup_rel_file(root, &backup_dir, rel)?;
     }
+    backup_rel_file(root, &backup_dir, ".dotagents/mcp.json")?;
 
     let mut summary = UnifySummary {
         sources_scanned: existing_files.len(),
@@ -328,10 +480,24 @@ pub fn run_unify<R: BufRead, W: Write>(
         let pos: Vec<&FoundRule> = group.iter().filter(|r| r.polarity == '+').collect();
         let neg: Vec<&FoundRule> = group.iter().filter(|r| r.polarity == '-').collect();
         if !pos.is_empty() && !neg.is_empty() {
-            let a = pos[0];
-            let b = neg[0];
+            let a = pos
+                .iter()
+                .copied()
+                .find(|r| agent_matches_priority(&r.source_agent, priority_agent))
+                .unwrap_or(pos[0]);
+            let b = neg
+                .iter()
+                .copied()
+                .find(|r| agent_matches_priority(&r.source_agent, priority_agent))
+                .unwrap_or(neg[0]);
             let choice = if auto_accept {
-                "1".to_string()
+                if agent_matches_priority(&b.source_agent, priority_agent)
+                    && !agent_matches_priority(&a.source_agent, priority_agent)
+                {
+                    "2".to_string()
+                } else {
+                    "1".to_string()
+                }
             } else {
                 let _ = writeln!(writer, "\n[CONFLICTO] Regla opuesta detectada:");
                 let _ = writeln!(
@@ -374,7 +540,7 @@ pub fn run_unify<R: BufRead, W: Write>(
     }
 
     // Resolve exclusive-group conflicts (e.g. npm vs pnpm)
-    for cp in find_exclusive_group_conflicts(&rules) {
+    for cp in find_exclusive_group_conflicts(&rules, priority_agent) {
         if excluded_normalized.contains(&cp.a.normalized)
             || excluded_normalized.contains(&cp.b.normalized)
         {
@@ -432,19 +598,22 @@ pub fn run_unify<R: BufRead, W: Write>(
         if valid.len() > 1 {
             summary.deduplicated += valid.len() - 1;
         }
-        let representative = &valid[0];
+        let representative = valid
+            .iter()
+            .find(|r| agent_matches_priority(&r.source_agent, priority_agent))
+            .unwrap_or(&valid[0]);
         if !shared_rules
             .iter()
             .any(|s| normalize_rule(s) == representative.normalized)
         {
-            // If rule appeared in only 1 agent and multiple agents exist, ask or promote
+            // If rule appeared in only 1 agent and multiple markdown rule files exist, ask or promote
             let unique_agents: Vec<&str> = {
                 let mut v: Vec<&str> = valid.iter().map(|r| r.source_agent.as_str()).collect();
                 v.sort();
                 v.dedup();
                 v
             };
-            if unique_agents.len() == 1 && !auto_accept && existing_files.len() > 1 {
+            if unique_agents.len() == 1 && !auto_accept && md_rule_files_count > 1 {
                 let _ = writeln!(
                     writer,
                     "\n[REGLA UNICA en {}] {}",
@@ -472,33 +641,44 @@ pub fn run_unify<R: BufRead, W: Write>(
         }
     }
 
-    // Write unified rules
+    // Write unified rules, skipping rules already defined in modular .dotagents/rules/*.md files
     let rules_dir = base.join("rules");
-    // Remove starter general.md if we actually unified real rules
-    if !shared_rules.is_empty() || !scoped_rules.is_empty() {
+    let existing_modular = collect_existing_modular_rules(&rules_dir);
+    shared_rules.retain(|r| !existing_modular.contains(&normalize_rule(r)));
+    for rlist in scoped_rules.values_mut() {
+        rlist.retain(|r| !existing_modular.contains(&normalize_rule(r)));
+    }
+    scoped_rules.retain(|_, v| !v.is_empty());
+
+    // Remove starter general.md if we actually unified real rules or modular rules cover them
+    if !shared_rules.is_empty() || !scoped_rules.is_empty() || !existing_modular.is_empty() {
         let starter = rules_dir.join("general.md");
         if starter.is_file() {
+            backup_rel_file(root, &backup_dir, ".dotagents/rules/general.md")?;
             let _ = fs::remove_file(starter);
         }
     }
 
+    let unified_path = rules_dir.join("unified.md");
     if !shared_rules.is_empty() {
         let bullets = shared_rules
             .iter()
-            .map(|r| format!("- {}", r))
+            .map(|r| format_rule_bullet(r))
             .collect::<Vec<_>>()
             .join("\n");
         let content = format!(
             "---\ndescription: Unified project guidelines\ntargets: [\"*\"]\nglobs: [\"*\"]\n---\n\n{}\n",
             bullets
         );
-        fs::write(rules_dir.join("unified.md"), content).map_err(|e| e.to_string())?;
+        fs::write(&unified_path, content).map_err(|e| e.to_string())?;
+    } else if unified_path.is_file() && !existing_modular.is_empty() {
+        let _ = fs::remove_file(&unified_path);
     }
 
     for (agent, rlist) in scoped_rules {
         let bullets = rlist
             .iter()
-            .map(|r| format!("- {}", r))
+            .map(|r| format_rule_bullet(r))
             .collect::<Vec<_>>()
             .join("\n");
         let content = format!(
@@ -509,15 +689,24 @@ pub fn run_unify<R: BufRead, W: Write>(
             .map_err(|e| e.to_string())?;
     }
 
-    // Merge MCP servers
-    let mut merged_mcp = McpManifest::default();
+    // Merge MCP servers, preserving existing entries in .dotagents/mcp.json
+    let mcp_path = base.join("mcp.json");
+    let mut merged_mcp = fs::read_to_string(&mcp_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<McpManifest>(&raw).ok())
+        .unwrap_or_default();
+    let had_candidates = !mcp_candidates.is_empty();
     for (srv_name, candidates) in mcp_candidates {
-        let chosen = if candidates.len() == 1 || auto_accept {
+        let chosen = if candidates.len() == 1 {
             candidates[0].1.clone()
+        } else if auto_accept {
+            candidates
+                .iter()
+                .find(|(src, _)| mcp_source_matches_priority(src, priority_agent))
+                .map(|(_, spec)| spec.clone())
+                .unwrap_or_else(|| candidates[0].1.clone())
         } else {
-            let all_same = candidates
-                .windows(2)
-                .all(|w| w[0].1.command == w[1].1.command && w[0].1.args == w[1].1.args);
+            let all_same = candidates.windows(2).all(|w| w[0].1 == w[1].1);
             if all_same {
                 candidates[0].1.clone()
             } else {
@@ -529,11 +718,10 @@ pub fn run_unify<R: BufRead, W: Write>(
                 for (idx, (src, spec)) in candidates.iter().enumerate() {
                     let _ = writeln!(
                         writer,
-                        "  {}) [{}] {} {}",
+                        "  {}) [{}] {}",
                         idx + 1,
                         src,
-                        spec.command,
-                        spec.args.join(" ")
+                        format_mcp_spec(spec)
                     );
                 }
                 let ans = prompt_choice(reader, writer, "Elige definicion", "1");
@@ -548,9 +736,9 @@ pub fn run_unify<R: BufRead, W: Write>(
         summary.mcp_merged += 1;
     }
 
-    if !merged_mcp.mcp_servers.is_empty() {
+    if had_candidates && !merged_mcp.mcp_servers.is_empty() {
         let json_out = serde_json::to_string_pretty(&merged_mcp).map_err(|e| e.to_string())? + "\n";
-        fs::write(base.join("mcp.json"), json_out).map_err(|e| e.to_string())?;
+        fs::write(&mcp_path, json_out).map_err(|e| e.to_string())?;
     }
 
     let _ = writeln!(

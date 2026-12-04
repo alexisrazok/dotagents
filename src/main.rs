@@ -4,7 +4,8 @@ mod unify;
 
 use clap::{Parser, Subcommand};
 use compiler::{
-    check_drift, compile_targets, import_existing, init_workspace, write_generated, ALL_TARGETS,
+    check_drift, compile_targets, import_existing, init_workspace, targets_include,
+    validate_targets, write_generated, ALL_TARGETS,
 };
 use std::io;
 use std::path::PathBuf;
@@ -62,11 +63,14 @@ enum Commands {
     },
 }
 
-fn parse_targets(raw: &str) -> Vec<String> {
-    raw.split(',')
+fn parse_targets(raw: &str) -> Result<Vec<String>, String> {
+    let list: Vec<String> = raw
+        .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .collect()
+        .collect();
+    validate_targets(&list)?;
+    Ok(list)
 }
 
 fn run(cli: Cli) -> Result<i32, String> {
@@ -86,14 +90,14 @@ fn run(cli: Cli) -> Result<i32, String> {
             Ok(0)
         }
         Commands::Unify { targets, auto } => {
+            let tlist = parse_targets(&targets)?;
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut reader = stdin.lock();
             let mut writer = stdout.lock();
             let summary = run_unify(&root, auto, &mut reader, &mut writer)?;
-            let tlist = parse_targets(&targets);
             let files = compile_targets(&root, &tlist, &home, is_windows)?;
-            let written = write_generated(&root, &files)?;
+            let written = write_generated(&root, &files, targets_include(&tlist, "cursor"))?;
             println!(
                 "Backup guardado en: {}\nRegenerados {} archivos sincronizados.",
                 summary.backup_dir, written
@@ -105,7 +109,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             dry_run,
             check,
         } => {
-            let tlist = parse_targets(&targets);
+            let tlist = parse_targets(&targets)?;
             let files = compile_targets(&root, &tlist, &home, is_windows)?;
             if check {
                 let drifted = check_drift(&root, &files);
@@ -126,12 +130,12 @@ fn run(cli: Cli) -> Result<i32, String> {
                 }
                 return Ok(0);
             }
-            let n = write_generated(&root, &files)?;
+            let n = write_generated(&root, &files, targets_include(&tlist, "cursor"))?;
             println!("Generated {} files for targets: {}", n, targets);
             Ok(0)
         }
         Commands::Sync { targets, from } => {
-            let tlist = parse_targets(&targets);
+            let tlist = parse_targets(&targets)?;
             let outcome = smart_sync(&root, &tlist, &home, is_windows, from.as_deref())?;
             match outcome.mode.as_str() {
                 "up-to-date" => println!("All agent configs are already in sync."),
@@ -148,7 +152,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             Ok(0)
         }
         Commands::Status { targets } => {
-            let tlist = parse_targets(&targets);
+            let tlist = parse_targets(&targets)?;
             let files = compile_targets(&root, &tlist, &home, is_windows)?;
             let drifted = check_drift(&root, &files);
             println!("Supported targets: {}", ALL_TARGETS.join(", "));

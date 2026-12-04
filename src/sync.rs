@@ -1,5 +1,7 @@
-use crate::compiler::{check_drift, compile_targets, init_workspace, write_generated};
-use crate::unify::run_unify;
+use crate::compiler::{
+    check_drift, compile_targets, init_workspace, targets_include, write_generated, ALL_TARGETS,
+};
+use crate::unify::run_unify_with_priority;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -40,6 +42,23 @@ fn dotagents_mtime(root: &Path) -> Option<SystemTime> {
     }
 }
 
+fn agent_from_source(src: &str) -> Option<&'static str> {
+    let lower = src.to_ascii_lowercase();
+    if lower == "claude" || lower == "claude.md" || lower == ".mcp.json" {
+        Some("claude")
+    } else if lower == "codex" || lower == "agents.md" || lower == ".codex/config.toml" {
+        Some("codex")
+    } else if lower == "gemini" || lower == "gemini.md" {
+        Some("gemini")
+    } else if lower == "cursor" || lower == ".cursorrules" || lower.starts_with(".cursor/") {
+        Some("cursor")
+    } else if lower == "copilot" || lower == ".github/copilot-instructions.md" {
+        Some("copilot")
+    } else {
+        None
+    }
+}
+
 /// Smart two-way sync:
 /// - If any drifted target file is newer than `.dotagents/` (e.g. Claude edited `CLAUDE.md` directly),
 ///   absorbs changes via `unify --auto` (with backup) before regenerating all targets.
@@ -56,11 +75,18 @@ pub fn smart_sync(
     }
 
     if let Some(agent) = force_from {
+        let priority = agent_from_source(agent).ok_or_else(|| {
+            format!(
+                "Invalid --from agent '{}'. Supported: {}",
+                agent,
+                ALL_TARGETS.join(", ")
+            )
+        })?;
         let mut sink = io::sink();
         let mut empty = io::empty();
-        run_unify(root, true, &mut empty, &mut sink)?;
+        run_unify_with_priority(root, true, Some(priority), &mut empty, &mut sink)?;
         let files = compile_targets(root, targets, home, is_windows)?;
-        let written = write_generated(root, &files)?;
+        let written = write_generated(root, &files, targets_include(targets, "cursor"))?;
         return Ok(SyncOutcome {
             mode: "absorbed".into(),
             newest_source: Some(agent.to_string()),
@@ -98,11 +124,12 @@ pub fn smart_sync(
     }
 
     if let Some((newest_rel, _)) = newer_target {
+        let priority = agent_from_source(&newest_rel);
         let mut sink = io::sink();
         let mut empty = io::empty();
-        run_unify(root, true, &mut empty, &mut sink)?;
+        run_unify_with_priority(root, true, priority, &mut empty, &mut sink)?;
         let refreshed = compile_targets(root, targets, home, is_windows)?;
-        let written = write_generated(root, &refreshed)?;
+        let written = write_generated(root, &refreshed, targets_include(targets, "cursor"))?;
         return Ok(SyncOutcome {
             mode: "absorbed".into(),
             newest_source: Some(newest_rel),
@@ -110,7 +137,7 @@ pub fn smart_sync(
         });
     }
 
-    let written = write_generated(root, &files)?;
+    let written = write_generated(root, &files, targets_include(targets, "cursor"))?;
     Ok(SyncOutcome {
         mode: "forward".into(),
         newest_source: None,
