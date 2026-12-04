@@ -54,7 +54,7 @@ impl Default for DotagentsConfig {
 }
 
 pub fn load_config(root: &Path) -> Result<DotagentsConfig, String> {
-    let cfg_path = root.join(".dotagents").join("config.toml");
+    let cfg_path = reject_path_symlinks(root, ".dotagents/config.toml")?;
     if !cfg_path.is_file() {
         return Ok(DotagentsConfig::default());
     }
@@ -447,7 +447,7 @@ pub fn import_existing(root: &Path) -> Result<usize, String> {
         ("copilot", ".github/copilot-instructions.md"),
     ];
     for (name, rel) in sources {
-        let src = join_rel(root, rel)?;
+        let src = reject_path_symlinks(root, rel)?;
         if src.is_file() {
             let content = fs::read_to_string(&src).map_err(|e| e.to_string())?;
             let dest =
@@ -463,14 +463,22 @@ pub fn import_existing(root: &Path) -> Result<usize, String> {
         }
     }
 
-    let cursor_rules_dir = root.join(".cursor").join("rules");
+    let cursor_rules_dir = reject_path_symlinks(root, ".cursor/rules")?;
     if cursor_rules_dir.is_dir() {
-        let mut mdc_paths: Vec<PathBuf> = fs::read_dir(&cursor_rules_dir)
+        let mut mdc_paths: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&cursor_rules_dir)
             .map_err(|e| e.to_string())?
             .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("mdc"))
-            .collect();
+        {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("mdc") {
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.mdc");
+                reject_if_symlink(&p, &format!(".cursor/rules/{}", fname))?;
+                if p.is_file() {
+                    mdc_paths.push(p);
+                }
+            }
+        }
         mdc_paths.sort();
         for p in mdc_paths {
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("cursor");
@@ -510,7 +518,7 @@ pub fn import_existing(root: &Path) -> Result<usize, String> {
     };
     let mut mcp_updated = false;
 
-    let mcp_src = root.join(".mcp.json");
+    let mcp_src = reject_path_symlinks(root, ".mcp.json")?;
     if mcp_src.is_file() {
         let raw = fs::read_to_string(&mcp_src).map_err(|e| e.to_string())?;
         let parsed: McpManifest =
@@ -522,7 +530,7 @@ pub fn import_existing(root: &Path) -> Result<usize, String> {
         imported += 1;
     }
 
-    let codex_toml = root.join(".codex").join("config.toml");
+    let codex_toml = reject_path_symlinks(root, ".codex/config.toml")?;
     if codex_toml.is_file() {
         let raw = fs::read_to_string(&codex_toml).map_err(|e| e.to_string())?;
         let servers = parse_codex_mcp_servers(&raw)?;
@@ -592,9 +600,7 @@ pub fn parse_frontmatter(raw: &str, name: &str) -> RuleDoc {
                     let val = v.trim();
                     list_key = None;
                     match key {
-                        "description" => {
-                            description = val.trim_matches('"').trim_matches('\'').to_string()
-                        }
+                        "description" => description = parse_yaml_scalar(val),
                         "targets" => {
                             if val.is_empty() {
                                 targets.clear();
@@ -630,6 +636,35 @@ pub fn parse_frontmatter(raw: &str, name: &str) -> RuleDoc {
         targets,
         always_apply,
         body,
+    }
+}
+
+fn parse_yaml_scalar(val: &str) -> String {
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if let Some(inner) = val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner.replace("''", "'")
+    } else {
+        val.to_string()
     }
 }
 
@@ -928,7 +963,7 @@ pub fn compile_targets_with_options(
         }
     }
 
-    let mcp_path = root.join(".dotagents").join("mcp.json");
+    let mcp_path = reject_path_symlinks(root, ".dotagents/mcp.json")?;
     if mcp_path.is_file() {
         let raw = fs::read_to_string(&mcp_path).map_err(|e| e.to_string())?;
         let manifest: McpManifest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;

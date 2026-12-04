@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use compiler::{
     check_drift, check_skills_drift, clean_generated, compile_skills, compile_targets,
     compile_targets_with_options, ensure_no_literal_secrets, estimate_tokens, find_literal_secrets,
-    import_existing, init_workspace, lint_workspace, load_config, load_state, save_state,
-    sync_skills_with_state, targets_include, update_git_exclude, validate_targets,
+    import_existing, init_workspace, lint_workspace, load_config, load_state, reject_path_symlinks,
+    save_state, sync_skills_with_state, targets_include, update_git_exclude, validate_targets,
     write_generated_with_state, DotagentsState, ALL_TARGETS,
 };
 use std::io;
@@ -116,7 +116,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         Commands::Init { git_exclude } => {
             let dir = init_workspace(&root)?;
             if git_exclude {
-                let cfg_path = dir.join("config.toml");
+                let cfg_path = reject_path_symlinks(&root, ".dotagents/config.toml")?;
                 if !cfg_path.exists() {
                     std::fs::write(&cfg_path, "git_exclude = true\n").map_err(|e| e.to_string())?;
                 }
@@ -140,6 +140,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             let mut reader = stdin.lock();
             let mut writer = stdout.lock();
             let summary = run_unify(&root, auto, &mut reader, &mut writer)?;
+            ensure_no_literal_secrets(&root)?;
             let files = compile_targets(&root, &tlist, &home, is_windows)?;
             let expected_skills = compile_skills(&root, &tlist)?;
             let mut state = load_state(&root);
@@ -266,7 +267,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             if dirty {
                 save_state(&root, &state)?;
             }
-            if git_exclude || (outcome.mode != "up-to-date" && load_config(&root)?.git_exclude) {
+            if git_exclude || load_config(&root)?.git_exclude {
                 sync_git_exclude_with_state(&root, &state)?;
             }
             match outcome.mode.as_str() {

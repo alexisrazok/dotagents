@@ -1,5 +1,6 @@
 use crate::compiler::{
-    init_workspace, parse_codex_mcp_servers, reject_path_symlinks, McpManifest, McpServerSpec,
+    init_workspace, parse_codex_mcp_servers, reject_if_symlink, reject_path_symlinks, McpManifest,
+    McpServerSpec,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -161,7 +162,9 @@ pub fn extract_rules_from_markdown(content: &str, agent: &str, file_rel: &str) -
 
 type McpCandidates = BTreeMap<String, Vec<(String, McpServerSpec)>>;
 
-fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<String>, usize) {
+fn collect_existing_sources(
+    root: &Path,
+) -> Result<(Vec<FoundRule>, McpCandidates, Vec<String>, usize), String> {
     let mut rules = Vec::new();
     let mut mcp_candidates: BTreeMap<String, Vec<(String, McpServerSpec)>> = BTreeMap::new();
     let mut existing_files = Vec::new();
@@ -175,10 +178,7 @@ fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<
         ("copilot", ".github/copilot-instructions.md"),
     ];
     for (agent, rel) in md_sources {
-        let mut p = root.to_path_buf();
-        for seg in rel.split('/') {
-            p.push(seg);
-        }
+        let p = reject_path_symlinks(root, rel)?;
         if p.is_file() {
             if let Ok(text) = fs::read_to_string(&p) {
                 existing_files.push(rel.to_string());
@@ -188,19 +188,23 @@ fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<
         }
     }
 
-    let cursor_rules_dir = root.join(".cursor").join("rules");
-    if let Ok(entries) = fs::read_dir(&cursor_rules_dir) {
-        let mut paths: Vec<_> = entries
+    let cursor_rules_dir = reject_path_symlinks(root, ".cursor/rules")?;
+    if cursor_rules_dir.is_dir() {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&cursor_rules_dir)
+            .map_err(|e| e.to_string())?
             .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
-        for p in paths {
-            let rel = format!(
-                ".cursor/rules/{}",
-                p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.mdc")
-            );
+        {
+            let p = entry.path();
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.mdc");
+            let rel = format!(".cursor/rules/{}", fname);
+            reject_if_symlink(&p, &rel)?;
+            if p.is_file() {
+                paths.push((p, rel));
+            }
+        }
+        paths.sort_by(|a, b| a.0.cmp(&b.0));
+        for (p, rel) in paths {
             if let Ok(text) = fs::read_to_string(&p) {
                 existing_files.push(rel.clone());
                 md_rule_files_count += 1;
@@ -211,10 +215,7 @@ fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<
 
     let mcp_json_sources = [".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json"];
     for rel in mcp_json_sources {
-        let mut p = root.to_path_buf();
-        for seg in rel.split('/') {
-            p.push(seg);
-        }
+        let p = reject_path_symlinks(root, rel)?;
         if p.is_file() {
             if let Ok(raw) = fs::read_to_string(&p) {
                 if let Ok(manifest) = serde_json::from_str::<McpManifest>(&raw) {
@@ -230,7 +231,7 @@ fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<
         }
     }
 
-    let codex_toml = root.join(".codex").join("config.toml");
+    let codex_toml = reject_path_symlinks(root, ".codex/config.toml")?;
     if codex_toml.is_file() {
         if let Ok(raw) = fs::read_to_string(&codex_toml) {
             if let Ok(servers) = parse_codex_mcp_servers(&raw) {
@@ -247,7 +248,7 @@ fn collect_existing_sources(root: &Path) -> (Vec<FoundRule>, McpCandidates, Vec<
         }
     }
 
-    (rules, mcp_candidates, existing_files, md_rule_files_count)
+    Ok((rules, mcp_candidates, existing_files, md_rule_files_count))
 }
 
 fn agent_matches_priority(agent: &str, priority: Option<&str>) -> bool {
@@ -444,7 +445,7 @@ pub fn run_unify_with_priority<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<UnifySummary, String> {
     let (rules, mcp_candidates, existing_files, md_rule_files_count) =
-        collect_existing_sources(root);
+        collect_existing_sources(root)?;
     let base = init_workspace(root)?;
     let rules_dir = reject_path_symlinks(root, ".dotagents/rules")?;
 

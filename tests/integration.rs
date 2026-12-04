@@ -1341,3 +1341,147 @@ fn windows_mcp_wrapping_handles_cmd_suffix_and_case_insensitivity() {
     assert_eq!(val["mcpServers"]["cmd_ext"]["args"][0], "/c");
     assert_eq!(val["mcpServers"]["cmd_ext"]["args"][1], "npx.cmd");
 }
+
+#[test]
+fn unify_blocks_literal_secrets_before_replicating_to_targets() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::write(
+        root.join(".mcp.json"),
+        r#"{"mcpServers":{"bad":{"command":"npx","args":["srv"],"env":{"OPENAI_API_KEY":"sk-proj-1234567890"}}}}"#,
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dotagents"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "unify",
+            "--auto",
+            "--targets",
+            "claude,cursor",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("sk-"));
+    assert!(!root.join(".cursor/mcp.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_git_exclude_rejects_dangling_symlink_config_toml() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_workspace(root).unwrap();
+
+    let outside = root.join("outside.toml");
+    symlink(&outside, root.join(".dotagents/config.toml")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dotagents"))
+        .args(["--root", root.to_str().unwrap(), "init", "--git-exclude"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("symlink"));
+    assert!(!outside.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn import_existing_rejects_symlink_in_claude_md() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let secret = dir.path().join("outside.md");
+    fs::write(&secret, "secret instructions").unwrap();
+    symlink(&secret, root.join("CLAUDE.md")).unwrap();
+
+    let err = import_existing(root).unwrap_err();
+    assert!(err.contains("symlink"));
+}
+
+#[test]
+fn sync_updates_git_exclude_when_up_to_date_and_config_enabled() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    let git_init = std::process::Command::new("git")
+        .arg("init")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    init_workspace(root).unwrap();
+    fs::write(root.join(".dotagents/config.toml"), "git_exclude = true\n").unwrap();
+
+    let gen_out = std::process::Command::new(env!("CARGO_BIN_EXE_dotagents"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "generate",
+            "--targets",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(gen_out.status.success());
+
+    let exclude_path = root.join(".git/info/exclude");
+    fs::write(&exclude_path, "").unwrap();
+
+    let sync_out = std::process::Command::new(env!("CARGO_BIN_EXE_dotagents"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "sync",
+            "--targets",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(sync_out.status.success());
+    let stdout = String::from_utf8_lossy(&sync_out.stdout);
+    assert!(stdout.contains("already in sync"));
+
+    let exclude_content = fs::read_to_string(&exclude_path).unwrap();
+    assert!(exclude_content.contains("CLAUDE.md"));
+}
+
+#[test]
+fn frontmatter_description_with_quotes_roundtrips_idempotently() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let home = PathBuf::from("/home/u");
+
+    fs::create_dir_all(root.join(".cursor/rules")).unwrap();
+    fs::write(
+        root.join(".cursor/rules/quotes.mdc"),
+        "---\ndescription: \"API \\\"v2\\\" \\\\ core\"\nglobs: *.rs\nalwaysApply: false\n---\n\n- Keep stable.\n",
+    )
+    .unwrap();
+
+    import_existing(root).unwrap();
+    let imported_md =
+        fs::read_to_string(root.join(".dotagents/rules/imported-cursor-quotes.md")).unwrap();
+    assert!(imported_md.contains("description: \"API \\\"v2\\\" \\\\ core\""));
+
+    let files = compile_targets(root, &["cursor".to_string()], &home, false).unwrap();
+    let mdc = files
+        .iter()
+        .find(|f| f.rel_path == ".cursor/rules/imported-cursor-quotes.mdc")
+        .unwrap();
+    assert!(mdc
+        .content
+        .contains("description: \"API \\\"v2\\\" \\\\ core\""));
+
+    let parsed = parse_frontmatter(&mdc.content, "quotes");
+    assert_eq!(parsed.description, "API \"v2\" \\ core");
+}
