@@ -5,10 +5,10 @@ mod unify;
 use clap::{Parser, Subcommand};
 use compiler::{
     check_drift, check_skills_drift, clean_generated, compile_skills, compile_targets,
-    compile_targets_with_options, ensure_no_literal_secrets, estimate_tokens, find_literal_secrets,
-    import_existing, init_workspace, lint_workspace, load_config, load_state, reject_path_symlinks,
-    save_state, sync_skills_with_state, targets_include, update_git_exclude, validate_targets,
-    write_generated_with_state, DotagentsState, ALL_TARGETS,
+    compile_targets_with_compile_options, ensure_no_literal_secrets, estimate_tokens,
+    find_literal_secrets, import_existing, init_workspace, lint_workspace, load_config, load_state,
+    reject_path_symlinks, save_state, sync_skills_with_state, targets_include, update_git_exclude,
+    validate_targets, write_generated_with_state, CompileOptions, DotagentsState, ALL_TARGETS,
 };
 use std::io;
 use std::path::PathBuf;
@@ -36,6 +36,10 @@ enum Commands {
     Init {
         #[arg(long)]
         git_exclude: bool,
+        #[arg(long)]
+        no_concise: bool,
+        #[arg(long)]
+        no_model_routing: bool,
     },
     /// Import existing CLAUDE.md, AGENTS.md, GEMINI.md, .cursorrules, and .mcp.json
     Import,
@@ -58,6 +62,10 @@ enum Commands {
         git_exclude: bool,
         #[arg(long)]
         vault: bool,
+        #[arg(long)]
+        concise: bool,
+        #[arg(long)]
+        model_routing: bool,
     },
     /// Smart sync: absorbs newer direct edits (e.g. CLAUDE.md) or regenerates from .dotagents/
     Sync {
@@ -113,13 +121,21 @@ fn run(cli: Cli) -> Result<i32, String> {
     let is_windows = cfg!(windows);
 
     match cli.command {
-        Commands::Init { git_exclude } => {
+        Commands::Init {
+            git_exclude,
+            no_concise,
+            no_model_routing,
+        } => {
             let dir = init_workspace(&root)?;
-            if git_exclude {
-                let cfg_path = reject_path_symlinks(&root, ".dotagents/config.toml")?;
-                if !cfg_path.exists() {
-                    std::fs::write(&cfg_path, "git_exclude = true\n").map_err(|e| e.to_string())?;
+            let cfg_path = reject_path_symlinks(&root, ".dotagents/config.toml")?;
+            if !cfg_path.exists() {
+                let mut lines = Vec::new();
+                if git_exclude {
+                    lines.push("git_exclude = true".to_string());
                 }
+                lines.push(format!("concise = {}", !no_concise));
+                lines.push(format!("model_routing = {}", !no_model_routing));
+                std::fs::write(&cfg_path, lines.join("\n") + "\n").map_err(|e| e.to_string())?;
             }
             let config = load_config(&root)?;
             if git_exclude || config.git_exclude {
@@ -148,6 +164,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 &root,
                 &files,
                 targets_include(&tlist, "cursor"),
+                targets_include(&tlist, "claude"),
                 &mut state,
             )?;
             let (skill_sync, skills_dirty) =
@@ -172,10 +189,22 @@ fn run(cli: Cli) -> Result<i32, String> {
             check,
             git_exclude,
             vault,
+            concise,
+            model_routing,
         } => {
             let tlist = parse_targets(&targets)?;
             let config = load_config(&root)?;
-            let files = compile_targets_with_options(&root, &tlist, &home, is_windows, vault)?;
+            let files = compile_targets_with_compile_options(
+                &root,
+                &tlist,
+                &home,
+                is_windows,
+                CompileOptions {
+                    vault_override: vault,
+                    concise_override: concise,
+                    model_routing_override: model_routing,
+                },
+            )?;
             let expected_skills = compile_skills(&root, &tlist)?;
 
             if check {
@@ -230,6 +259,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 &root,
                 &files,
                 targets_include(&tlist, "cursor"),
+                targets_include(&tlist, "claude"),
                 &mut state,
             )?;
             let (skill_sync, skills_dirty) =

@@ -90,8 +90,13 @@ fn apply_sync_outputs(
     files: &[GeneratedFile],
     state: &mut DotagentsState,
 ) -> Result<(usize, bool), String> {
-    let (written, files_dirty) =
-        write_generated_with_state(root, files, targets_include(targets, "cursor"), state)?;
+    let (written, files_dirty) = write_generated_with_state(
+        root,
+        files,
+        targets_include(targets, "cursor"),
+        targets_include(targets, "claude"),
+        state,
+    )?;
     let expected_skills = compile_skills(root, targets)?;
     let (skill_sync, skills_dirty) =
         sync_skills_with_state(root, targets, &expected_skills, state)?;

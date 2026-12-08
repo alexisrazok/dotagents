@@ -1485,3 +1485,253 @@ fn frontmatter_description_with_quotes_roundtrips_idempotently() {
     let parsed = parse_frontmatter(&mdc.content, "quotes");
     assert_eq!(parsed.description, "API \"v2\" \\ core");
 }
+
+#[test]
+fn concise_mode_generates_brief_rule_across_all_targets_and_lint() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let home = PathBuf::from("/home/u");
+    init_workspace(root).unwrap();
+    fs::write(root.join(".dotagents/config.toml"), "concise = true\n").unwrap();
+
+    let targets: Vec<String> = ALL_TARGETS.iter().map(|s| (*s).to_string()).collect();
+    let files = compile_targets(root, &targets, &home, false).unwrap();
+
+    let expected_rule = "Be maximally concise to save tokens";
+    for rel in [
+        "CLAUDE.md",
+        "AGENTS.md",
+        "GEMINI.md",
+        ".github/copilot-instructions.md",
+        ".cursor/rules/concise.mdc",
+    ] {
+        let gf = files.iter().find(|f| f.rel_path == rel).unwrap();
+        assert!(gf.content.contains(expected_rule), "missing in {}", rel);
+    }
+
+    let report = compiler::lint_workspace(root, &targets, &home, false).unwrap();
+    assert!(report
+        .rule_tokens
+        .iter()
+        .any(|(name, tok)| name == "concise" && *tok > 0));
+
+    // User-defined concise.md takes precedence over synthetic concise rule
+    fs::write(
+        root.join(".dotagents/rules/concise.md"),
+        "---\ndescription: Custom concise\ntargets: [\"*\"]\n---\n\n- Custom brief output.\n",
+    )
+    .unwrap();
+    let files_custom = compile_targets(root, &["claude".to_string()], &home, false).unwrap();
+    let claude = files_custom
+        .iter()
+        .find(|f| f.rel_path == "CLAUDE.md")
+        .unwrap();
+    assert!(claude.content.contains("Custom brief output."));
+    assert!(!claude.content.contains(expected_rule));
+}
+
+#[test]
+fn model_routing_generates_scoped_rules_claude_agents_and_codex_profiles() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let home = PathBuf::from("/home/u");
+    init_workspace(root).unwrap();
+    fs::write(
+        root.join(".dotagents/config.toml"),
+        "model_routing = true\n",
+    )
+    .unwrap();
+
+    // Pre-existing .codex/config.toml with user keys and custom fast profile
+    fs::create_dir_all(root.join(".codex")).unwrap();
+    fs::write(
+        root.join(".codex/config.toml"),
+        "model = \"gpt-5\"\n\n[profiles.fast]\nmodel_reasoning_effort = \"minimal\"\n\n[profiles.custom]\nmodel_reasoning_effort = \"low\"\n",
+    )
+    .unwrap();
+
+    // Custom agent in .dotagents/agents/ should compile and override default if same name
+    fs::create_dir_all(root.join(".dotagents/agents")).unwrap();
+    fs::write(
+        root.join(".dotagents/agents/reviewer.md"),
+        "---\nname: reviewer\ndescription: Custom reviewer\nmodel: sonnet\n---\n\nReview carefully.\n",
+    )
+    .unwrap();
+
+    let targets: Vec<String> = ALL_TARGETS.iter().map(|s| (*s).to_string()).collect();
+    let files = compile_targets(root, &targets, &home, false).unwrap();
+
+    let claude_md = files.iter().find(|f| f.rel_path == "CLAUDE.md").unwrap();
+    assert!(claude_md.content.contains("haiku (explorer)"));
+    assert!(!claude_md.content.contains("flash_lite"));
+    assert!(!claude_md.content.contains("Codex profiles"));
+
+    let gemini_md = files.iter().find(|f| f.rel_path == "GEMINI.md").unwrap();
+    assert!(gemini_md.content.contains("flash_lite"));
+    assert!(!gemini_md.content.contains("haiku (explorer)"));
+
+    let agents_md = files.iter().find(|f| f.rel_path == "AGENTS.md").unwrap();
+    assert!(agents_md.content.contains("Codex profiles"));
+    assert!(!agents_md.content.contains("haiku (explorer)"));
+
+    let cursor_routing = files
+        .iter()
+        .find(|f| f.rel_path == ".cursor/rules/model-routing-cursor.mdc")
+        .unwrap();
+    assert!(cursor_routing.content.contains("fast/light models"));
+    assert!(!files
+        .iter()
+        .any(|f| f.rel_path.starts_with(".cursor/rules/model-routing-claude")));
+
+    // .claude/agents/*.md
+    let explorer = files
+        .iter()
+        .find(|f| f.rel_path == ".claude/agents/explorer.md")
+        .unwrap();
+    assert!(explorer.content.contains("model: haiku"));
+    assert!(explorer.content.contains("tools: Read, Grep, Glob, Bash"));
+
+    let builder = files
+        .iter()
+        .find(|f| f.rel_path == ".claude/agents/builder.md")
+        .unwrap();
+    assert!(builder.content.contains("model: sonnet"));
+
+    let architect = files
+        .iter()
+        .find(|f| f.rel_path == ".claude/agents/architect.md")
+        .unwrap();
+    assert!(architect.content.contains("model: opus"));
+
+    let reviewer = files
+        .iter()
+        .find(|f| f.rel_path == ".claude/agents/reviewer.md")
+        .unwrap();
+    assert!(reviewer.content.contains("Custom reviewer"));
+
+    // .codex/config.toml generated even with empty mcpServers, preserving user keys & fast profile
+    let codex_toml = files
+        .iter()
+        .find(|f| f.rel_path == ".codex/config.toml")
+        .unwrap();
+    let parsed: toml::Value = toml::from_str(&codex_toml.content).unwrap();
+    assert_eq!(parsed["model"].as_str(), Some("gpt-5"));
+    assert_eq!(
+        parsed["profiles"]["fast"]["model_reasoning_effort"].as_str(),
+        Some("minimal")
+    );
+    assert_eq!(
+        parsed["profiles"]["balanced"]["model_reasoning_effort"].as_str(),
+        Some("medium")
+    );
+    assert_eq!(
+        parsed["profiles"]["deep"]["model_reasoning_effort"].as_str(),
+        Some("high")
+    );
+    assert_eq!(
+        parsed["profiles"]["custom"]["model_reasoning_effort"].as_str(),
+        Some("low")
+    );
+}
+
+#[test]
+fn prunes_orphaned_claude_agents_and_cleans_codex_profiles() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let home = PathBuf::from("/home/u");
+    init_workspace(root).unwrap();
+    fs::write(
+        root.join(".dotagents/config.toml"),
+        "model_routing = true\n",
+    )
+    .unwrap();
+
+    let targets = vec!["claude".to_string(), "codex".to_string()];
+    let files = compile_targets(root, &targets, &home, false).unwrap();
+    write_generated(root, &files, false).unwrap();
+    assert!(root.join(".claude/agents/explorer.md").is_file());
+    assert!(root.join(".claude/agents/builder.md").is_file());
+    assert!(root.join(".claude/agents/architect.md").is_file());
+    assert!(root.join(".codex/config.toml").is_file());
+
+    // Disabling model_routing prunes orphaned .claude/agents/*.md
+    fs::write(
+        root.join(".dotagents/config.toml"),
+        "model_routing = false\n",
+    )
+    .unwrap();
+    let files_off = compile_targets(root, &targets, &home, false).unwrap();
+    write_generated(root, &files_off, false).unwrap();
+    assert!(!root.join(".claude/agents/explorer.md").exists());
+    assert!(!root.join(".claude/agents/builder.md").exists());
+    assert!(!root.join(".claude/agents/architect.md").exists());
+
+    // Re-enable and write again, then clean_generated removes .codex/config.toml completely when empty
+    fs::write(
+        root.join(".dotagents/config.toml"),
+        "model_routing = true\n",
+    )
+    .unwrap();
+    let files_on = compile_targets(root, &targets, &home, false).unwrap();
+    write_generated(root, &files_on, false).unwrap();
+    assert!(root.join(".codex/config.toml").is_file());
+
+    clean_generated(root).unwrap();
+    assert!(!root.join(".codex/config.toml").exists());
+    assert!(!root.join(".claude/agents/explorer.md").exists());
+}
+
+#[test]
+fn cli_init_sets_concise_and_model_routing_and_generate_overrides() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dotagents"))
+        .args(["--root", root.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let cfg = fs::read_to_string(root.join(".dotagents/config.toml")).unwrap();
+    assert!(cfg.contains("concise = true"));
+    assert!(cfg.contains("model_routing = true"));
+
+    // Test --no-concise --no-model-routing and generate overrides in a fresh dir
+    let dir2 = TempDir::new().unwrap();
+    let root2 = dir2.path();
+    let out2 = std::process::Command::new(env!("CARGO_BIN_EXE_dotagents"))
+        .args([
+            "--root",
+            root2.to_str().unwrap(),
+            "init",
+            "--no-concise",
+            "--no-model-routing",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+
+    let cfg2 = fs::read_to_string(root2.join(".dotagents/config.toml")).unwrap();
+    assert!(cfg2.contains("concise = false"));
+    assert!(cfg2.contains("model_routing = false"));
+
+    let gen_out = std::process::Command::new(env!("CARGO_BIN_EXE_dotagents"))
+        .args([
+            "--root",
+            root2.to_str().unwrap(),
+            "generate",
+            "--targets",
+            "claude,codex",
+            "--concise",
+            "--model-routing",
+        ])
+        .output()
+        .unwrap();
+    assert!(gen_out.status.success());
+
+    let claude_md = fs::read_to_string(root2.join("CLAUDE.md")).unwrap();
+    assert!(claude_md.contains("Be maximally concise to save tokens"));
+    assert!(claude_md.contains("haiku (explorer)"));
+    assert!(root2.join(".claude/agents/explorer.md").is_file());
+    assert!(root2.join(".codex/config.toml").is_file());
+}

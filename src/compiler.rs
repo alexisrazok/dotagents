@@ -41,6 +41,10 @@ pub struct DotagentsConfig {
     pub vault_wrap: bool,
     #[serde(default = "default_warn_tokens")]
     pub warn_tokens: usize,
+    #[serde(default)]
+    pub concise: bool,
+    #[serde(default)]
+    pub model_routing: bool,
 }
 
 impl Default for DotagentsConfig {
@@ -49,8 +53,17 @@ impl Default for DotagentsConfig {
             git_exclude: false,
             vault_wrap: false,
             warn_tokens: DEFAULT_WARN_TOKENS,
+            concise: false,
+            model_routing: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompileOptions {
+    pub vault_override: bool,
+    pub concise_override: bool,
+    pub model_routing_override: bool,
 }
 
 pub fn load_config(root: &Path) -> Result<DotagentsConfig, String> {
@@ -707,6 +720,105 @@ pub fn load_rules(root: &Path) -> Result<Vec<RuleDoc>, String> {
     Ok(docs)
 }
 
+const CONCISE_RULE_BODY: &str = "- Be maximally concise to save tokens: output only direct answers, code, or exact changes; skip preambles, recaps, and filler.";
+
+const MODEL_ROUTING_RULES: &[(&str, &str)] = &[
+    ("claude", "- Route subagents by task cost: use haiku (explorer) for read-only search/lookup, sonnet (builder) for implementation/tests, and opus (architect) for complex planning or unblocking."),
+    ("gemini", "- Route subagents by task cost: use flash_lite or flash for searches/simple tasks, inherit for standard edits, and pro only for complex architecture or blockers."),
+    ("codex", "- Match reasoning effort to the task using Codex profiles: fast (low) for lookups/simple edits, balanced (medium) for implementation, deep (high) for architecture or hard debugging."),
+    ("cursor", "- Use fast/light models for codebase lookups and routine edits; reserve reasoning/frontier models for architecture and multi-file debugging."),
+];
+
+const DEFAULT_CLAUDE_AGENTS: &[(&str, &str)] = &[
+    (
+        "explorer",
+        "---\nname: explorer\ndescription: Fast read-only codebase search, file lookup, and symbol discovery.\ntools: Read, Grep, Glob, Bash\nmodel: haiku\n---\n\nSearch the codebase quickly and return exact file paths, line numbers, and concise findings. Do not modify files.\n",
+    ),
+    (
+        "builder",
+        "---\nname: builder\ndescription: Standard implementation, refactoring, and test execution.\nmodel: sonnet\n---\n\nImplement the requested changes cleanly, run relevant tests, and report concise results.\n",
+    ),
+    (
+        "architect",
+        "---\nname: architect\ndescription: Complex architecture planning, multi-file design, and hard debugging.\nmodel: opus\n---\n\nAnalyze root causes and design minimal, clean solutions for complex blockers or architectural changes.\n",
+    ),
+];
+
+fn load_effective_rules(root: &Path, config: &DotagentsConfig) -> Result<Vec<RuleDoc>, String> {
+    let mut docs = load_rules(root)?;
+    if config.concise && !docs.iter().any(|d| d.name == "concise") {
+        docs.push(RuleDoc {
+            name: "concise".to_string(),
+            description: "Concise output".to_string(),
+            globs: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+            always_apply: Some(true),
+            body: CONCISE_RULE_BODY.to_string(),
+        });
+    }
+    if config.model_routing {
+        for (target, body) in MODEL_ROUTING_RULES {
+            let name = format!("model-routing-{}", target);
+            if !docs.iter().any(|d| d.name == name) {
+                docs.push(RuleDoc {
+                    name,
+                    description: format!("Model routing ({})", target),
+                    globs: vec!["*".to_string()],
+                    targets: vec![(*target).to_string()],
+                    always_apply: Some(true),
+                    body: (*body).to_string(),
+                });
+            }
+        }
+    }
+    Ok(docs)
+}
+
+fn compile_claude_agents(root: &Path, model_routing: bool) -> Result<Vec<GeneratedFile>, String> {
+    let agents_dir = reject_path_symlinks(root, ".dotagents/agents")?;
+    let mut defined = HashSet::new();
+    let mut out = Vec::new();
+
+    if agents_dir.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&agents_dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("agent.md");
+            let rel_src = format!(".dotagents/agents/{}", fname);
+            reject_if_symlink(&path, &rel_src)?;
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("agent");
+            let name = sanitize_rule_name(stem)?;
+            let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            defined.insert(name.clone());
+            out.push(GeneratedFile {
+                rel_path: format!(".claude/agents/{}.md", name),
+                content,
+            });
+        }
+    }
+
+    if model_routing {
+        for (name, content) in DEFAULT_CLAUDE_AGENTS {
+            if !defined.contains(*name) {
+                out.push(GeneratedFile {
+                    rel_path: format!(".claude/agents/{}.md", name),
+                    content: (*content).to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 fn rule_applies(doc: &RuleDoc, target: &str) -> bool {
     doc.targets
         .iter()
@@ -843,10 +955,37 @@ fn string_map_to_toml(map: &BTreeMap<String, String>) -> toml::Value {
     toml::Value::Table(tbl)
 }
 
-fn render_codex_toml(root: &Path, rendered: &McpManifest) -> Result<Option<String>, String> {
+fn apply_codex_routing_profiles(
+    toml_root: &mut toml::map::Map<String, toml::Value>,
+) -> Result<(), String> {
+    let profiles_val = toml_root
+        .entry("profiles".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let profiles_tbl = profiles_val
+        .as_table_mut()
+        .ok_or_else(|| "Existing 'profiles' in .codex/config.toml is not a table".to_string())?;
+
+    for (name, effort) in [("fast", "low"), ("balanced", "medium"), ("deep", "high")] {
+        if !profiles_tbl.contains_key(name) {
+            let mut entry = toml::map::Map::new();
+            entry.insert(
+                "model_reasoning_effort".into(),
+                toml::Value::String(effort.into()),
+            );
+            profiles_tbl.insert(name.into(), toml::Value::Table(entry));
+        }
+    }
+    Ok(())
+}
+
+fn render_codex_toml(
+    root: &Path,
+    rendered: &McpManifest,
+    model_routing: bool,
+) -> Result<Option<String>, String> {
     let codex_toml_path = reject_path_symlinks(root, ".codex/config.toml")?;
     let exists = codex_toml_path.is_file();
-    if rendered.mcp_servers.is_empty() && !exists {
+    if rendered.mcp_servers.is_empty() && !model_routing && !exists {
         return Ok(None);
     }
 
@@ -890,6 +1029,10 @@ fn render_codex_toml(root: &Path, rendered: &McpManifest) -> Result<Option<Strin
         toml_root.insert("mcp_servers".into(), toml::Value::Table(servers_tbl));
     }
 
+    if model_routing {
+        apply_codex_routing_profiles(&mut toml_root)?;
+    }
+
     let toml_text =
         toml::to_string_pretty(&toml::Value::Table(toml_root)).map_err(|e| e.to_string())?;
     Ok(Some(toml_text))
@@ -911,10 +1054,32 @@ pub fn compile_targets_with_options(
     is_windows: bool,
     vault_override: bool,
 ) -> Result<Vec<GeneratedFile>, String> {
+    compile_targets_with_compile_options(
+        root,
+        targets,
+        home,
+        is_windows,
+        CompileOptions {
+            vault_override,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn compile_targets_with_compile_options(
+    root: &Path,
+    targets: &[String],
+    home: &Path,
+    is_windows: bool,
+    opts: CompileOptions,
+) -> Result<Vec<GeneratedFile>, String> {
     validate_targets(targets)?;
-    let config = load_config(root)?;
-    let vault_wrap = config.vault_wrap || vault_override;
-    let docs = load_rules(root)?;
+    let mut config = load_config(root)?;
+    config.vault_wrap |= opts.vault_override;
+    config.concise |= opts.concise_override;
+    config.model_routing |= opts.model_routing_override;
+    let vault_wrap = config.vault_wrap;
+    let docs = load_effective_rules(root, &config)?;
     let mut outputs = Vec::new();
 
     let wants = |t: &str| targets_include(targets, t);
@@ -924,6 +1089,7 @@ pub fn compile_targets_with_options(
             rel_path: "CLAUDE.md".into(),
             content: render_markdown_bundle(&docs, "claude"),
         });
+        outputs.extend(compile_claude_agents(root, config.model_routing)?);
     }
     if wants("codex") {
         outputs.push(GeneratedFile {
@@ -964,11 +1130,16 @@ pub fn compile_targets_with_options(
     }
 
     let mcp_path = reject_path_symlinks(root, ".dotagents/mcp.json")?;
-    if mcp_path.is_file() {
+    let rendered = if mcp_path.is_file() {
         let raw = fs::read_to_string(&mcp_path).map_err(|e| e.to_string())?;
         let manifest: McpManifest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        let rendered = render_mcp_for_os(&manifest, home, is_windows, vault_wrap)?;
-        let json_text = serde_json::to_string_pretty(&rendered).map_err(|e| e.to_string())? + "\n";
+        Some(render_mcp_for_os(&manifest, home, is_windows, vault_wrap)?)
+    } else {
+        None
+    };
+
+    if let Some(ref rendered) = rendered {
+        let json_text = serde_json::to_string_pretty(rendered).map_err(|e| e.to_string())? + "\n";
 
         if (wants("claude") || wants("gemini"))
             && (!rendered.mcp_servers.is_empty() || root.join(".mcp.json").is_file())
@@ -986,13 +1157,16 @@ pub fn compile_targets_with_options(
                 content: json_text,
             });
         }
-        if wants("codex") {
-            if let Some(toml_text) = render_codex_toml(root, &rendered)? {
-                outputs.push(GeneratedFile {
-                    rel_path: ".codex/config.toml".into(),
-                    content: toml_text,
-                });
-            }
+    }
+
+    if wants("codex") {
+        let empty_manifest = McpManifest::default();
+        let codex_manifest = rendered.as_ref().unwrap_or(&empty_manifest);
+        if let Some(toml_text) = render_codex_toml(root, codex_manifest, config.model_routing)? {
+            outputs.push(GeneratedFile {
+                rel_path: ".codex/config.toml".into(),
+                content: toml_text,
+            });
         }
     }
 
@@ -1010,6 +1184,45 @@ pub(crate) fn reject_if_symlink(path: &Path, rel_path: &str) -> Result<(), Strin
     }
 }
 
+fn prune_orphaned_dir_files(
+    root: &Path,
+    dir_rel: &str,
+    ext: &str,
+    files: &[GeneratedFile],
+    state: &mut DotagentsState,
+) -> Result<bool, String> {
+    let dir = reject_path_symlinks(root, dir_rel)?;
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let prefix = format!("{}/", dir_rel);
+    let dot_ext = format!(".{}", ext);
+    let expected: HashSet<&str> = files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .filter(|p| p.starts_with(&prefix) && p.ends_with(&dot_ext))
+        .collect();
+    let mut dirty = false;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    let rel = format!("{}{}", prefix, fname);
+                    if !expected.contains(rel.as_str()) {
+                        reject_if_symlink(&p, &rel)?;
+                        let _ = fs::remove_file(&p);
+                        if state.files.remove(&rel).is_some() {
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(dirty)
+}
+
 #[allow(dead_code)]
 pub fn write_generated(
     root: &Path,
@@ -1017,7 +1230,11 @@ pub fn write_generated(
     prune_cursor: bool,
 ) -> Result<usize, String> {
     let mut state = load_state(root);
-    let (written, dirty) = write_generated_with_state(root, files, prune_cursor, &mut state)?;
+    let prune_claude = files
+        .iter()
+        .any(|f| f.rel_path == "CLAUDE.md" || f.rel_path.starts_with(".claude/agents/"));
+    let (written, dirty) =
+        write_generated_with_state(root, files, prune_cursor, prune_claude, &mut state)?;
     if dirty {
         save_state(root, &state)?;
     }
@@ -1028,6 +1245,7 @@ pub fn write_generated_with_state(
     root: &Path,
     files: &[GeneratedFile],
     prune_cursor: bool,
+    prune_claude: bool,
     state: &mut DotagentsState,
 ) -> Result<(usize, bool), String> {
     let mut state_dirty = false;
@@ -1047,31 +1265,16 @@ pub fn write_generated_with_state(
 
     // Clean orphaned .cursor/rules/*.mdc when cursor target is active
     if prune_cursor || files.iter().any(|f| f.rel_path.starts_with(".cursor/")) {
-        let cursor_rules_dir = reject_path_symlinks(root, ".cursor/rules")?;
-        if cursor_rules_dir.is_dir() {
-            let expected: HashSet<&str> = files
-                .iter()
-                .map(|f| f.rel_path.as_str())
-                .filter(|p| p.starts_with(".cursor/rules/") && p.ends_with(".mdc"))
-                .collect();
-            if let Ok(entries) = fs::read_dir(&cursor_rules_dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    let p = entry.path();
-                    if p.extension().and_then(|s| s.to_str()) == Some("mdc") {
-                        if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                            let rel = format!(".cursor/rules/{}", fname);
-                            if !expected.contains(rel.as_str()) {
-                                reject_if_symlink(&p, &rel)?;
-                                let _ = fs::remove_file(&p);
-                                if state.files.remove(&rel).is_some() {
-                                    state_dirty = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        state_dirty |= prune_orphaned_dir_files(root, ".cursor/rules", "mdc", files, state)?;
+    }
+
+    // Clean orphaned .claude/agents/*.md when claude target is active
+    if prune_claude
+        || files
+            .iter()
+            .any(|f| f.rel_path == "CLAUDE.md" || f.rel_path.starts_with(".claude/agents/"))
+    {
+        state_dirty |= prune_orphaned_dir_files(root, ".claude/agents", "md", files, state)?;
     }
 
     Ok((files.len(), state_dirty))
@@ -1663,7 +1866,19 @@ pub fn clean_generated(root: &Path) -> Result<usize, String> {
             let raw = fs::read_to_string(&p).map_err(|e| e.to_string())?;
             let mut tbl = toml::from_str::<toml::map::Map<String, toml::Value>>(&raw)
                 .map_err(|e| format!("Failed to parse .codex/config.toml: {}", e))?;
-            if tbl.remove("mcp_servers").is_some() {
+            let mut touched = tbl.remove("mcp_servers").is_some();
+            if let Some(toml::Value::Table(profiles)) = tbl.get_mut("profiles") {
+                for key in ["fast", "balanced", "deep"] {
+                    if profiles.remove(key).is_some() {
+                        touched = true;
+                    }
+                }
+                if profiles.is_empty() {
+                    tbl.remove("profiles");
+                    touched = true;
+                }
+            }
+            if touched {
                 removed += 1;
             }
             if tbl.is_empty() {
@@ -1707,7 +1922,7 @@ pub fn lint_workspace(
     is_windows: bool,
 ) -> Result<LintReport, String> {
     let config = load_config(root)?;
-    let docs = load_rules(root)?;
+    let docs = load_effective_rules(root, &config)?;
     let rule_tokens = docs
         .iter()
         .map(|d| (d.name.clone(), estimate_tokens(&d.body)))
