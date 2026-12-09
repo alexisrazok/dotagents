@@ -1190,6 +1190,7 @@ fn prune_orphaned_dir_files(
     ext: &str,
     files: &[GeneratedFile],
     state: &mut DotagentsState,
+    only_state_tracked: bool,
 ) -> Result<bool, String> {
     let dir = reject_path_symlinks(root, dir_rel)?;
     if !dir.is_dir() {
@@ -1209,7 +1210,9 @@ fn prune_orphaned_dir_files(
             if p.extension().and_then(|s| s.to_str()) == Some(ext) {
                 if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
                     let rel = format!("{}{}", prefix, fname);
-                    if !expected.contains(rel.as_str()) {
+                    if !expected.contains(rel.as_str())
+                        && (!only_state_tracked || state.files.contains_key(&rel))
+                    {
                         reject_if_symlink(&p, &rel)?;
                         let _ = fs::remove_file(&p);
                         if state.files.remove(&rel).is_some() {
@@ -1265,16 +1268,16 @@ pub fn write_generated_with_state(
 
     // Clean orphaned .cursor/rules/*.mdc when cursor target is active
     if prune_cursor || files.iter().any(|f| f.rel_path.starts_with(".cursor/")) {
-        state_dirty |= prune_orphaned_dir_files(root, ".cursor/rules", "mdc", files, state)?;
+        state_dirty |= prune_orphaned_dir_files(root, ".cursor/rules", "mdc", files, state, false)?;
     }
 
-    // Clean orphaned .claude/agents/*.md when claude target is active
+    // Clean orphaned .claude/agents/*.md when claude target is active (only files managed by dotagents)
     if prune_claude
         || files
             .iter()
             .any(|f| f.rel_path == "CLAUDE.md" || f.rel_path.starts_with(".claude/agents/"))
     {
-        state_dirty |= prune_orphaned_dir_files(root, ".claude/agents", "md", files, state)?;
+        state_dirty |= prune_orphaned_dir_files(root, ".claude/agents", "md", files, state, true)?;
     }
 
     Ok((files.len(), state_dirty))

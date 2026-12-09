@@ -1735,3 +1735,42 @@ fn cli_init_sets_concise_and_model_routing_and_generate_overrides() {
     assert!(root2.join(".claude/agents/explorer.md").is_file());
     assert!(root2.join(".codex/config.toml").is_file());
 }
+
+#[test]
+fn preserves_existing_unmanaged_claude_agents_when_pruning() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let home = PathBuf::from("/home/u");
+    init_workspace(root).unwrap();
+    fs::write(
+        root.join(".dotagents/config.toml"),
+        "model_routing = true\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(root.join(".claude/agents")).unwrap();
+    fs::write(
+        root.join(".claude/agents/repo-custom.md"),
+        "---\nname: repo-custom\ndescription: Custom repo agent\n---\n\nKeep me.\n",
+    )
+    .unwrap();
+
+    let targets = vec!["claude".to_string()];
+    let files = compile_targets(root, &targets, &home, false).unwrap();
+    write_generated(root, &files, false).unwrap();
+
+    assert!(root.join(".claude/agents/repo-custom.md").is_file());
+    assert!(root.join(".claude/agents/explorer.md").is_file());
+
+    // Disable model_routing: explorer.md should be pruned, repo-custom.md must remain
+    fs::write(
+        root.join(".dotagents/config.toml"),
+        "model_routing = false\n",
+    )
+    .unwrap();
+    let files2 = compile_targets(root, &targets, &home, false).unwrap();
+    write_generated(root, &files2, false).unwrap();
+
+    assert!(root.join(".claude/agents/repo-custom.md").is_file());
+    assert!(!root.join(".claude/agents/explorer.md").exists());
+}
