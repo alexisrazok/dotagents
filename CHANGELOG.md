@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0] - 2026-12-09
+
+### Added
+- `concise` mode in `.dotagents/config.toml` and CLI flags (`--concise` / `--no-concise`) to enforce ultra-brief, token-saving agent responses.
+- Per-agent `model_routing` (`--model-routing` / `--no-model-routing`) generating scoped routing rules for Claude, Gemini, Codex, and Cursor without cross-agent bloat.
+- Native `.claude/agents/*.md` compilation (plus default `explorer` on `haiku`, `builder` on `sonnet`, and `architect` on `opus`) and Codex reasoning profiles (`fast`, `balanced`, `deep`) in `.codex/config.toml`.
+- `authors`, `homepage`, and `publisher` metadata across `Cargo.toml` and `SKILL.md` manifests.
+
+### Fixed
+- Preserve repository-owned `.claude/agents/*.md` files not managed by `dotagents` during orphan pruning.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
