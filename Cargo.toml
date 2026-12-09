@@ -2,8 +2,10 @@
 name = "dotagents-cli"
 version = "0.2.0"
 edition = "2021"
+authors = ["alexisrazok"]
 description = "Universal compiler and syncer for AI coding agent rules, skills, and MCP configs (Claude Code, Codex, Antigravity/Gemini, Cursor, Copilot)."
 license = "Apache-2.0"
+homepage = "https://github.com/alexisrazok/dotagents"
 repository = "https://github.com/alexisrazok/dotagents"
 readme = "README.md"
 keywords = ["ai", "agents", "mcp", "claude", "cursor"]

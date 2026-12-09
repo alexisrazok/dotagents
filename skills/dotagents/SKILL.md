@@ -1,6 +1,10 @@
 ---
 name: dotagents
 description: Universal compiler and reconciliation wizard for AI coding agent rules and MCP configs (Claude Code, Codex, Antigravity/Gemini, Cursor, Copilot). Trigger whenever a project has multiple unsynchronized agent files, after editing .dotagents/, when switching agents mid-project, or when setting up multi-agent rules in a repository.
+author: alexisrazok
+publisher: alexisrazok
+repository: https://github.com/alexisrazok/dotagents
+license: Apache-2.0
 ---
 
 # dotagents
